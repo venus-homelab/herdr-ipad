@@ -90,3 +90,44 @@ export LD_LIBRARY_PATH=<x-ld64 宿主运行库>
 cargo build -Zbuild-std=panic_abort,core,std --target armv7s-apple-ios --release
 # 部署：cat 流传输 → chmod 755 → chown mobile:mobile → ldid -S
 ```
+
+
+## 8. attach 卡点（2026-11-29 深挖记录，待上游级修复）
+
+**现象**：machine add / 暖启动稳定可用；attach（长连接，服务端初始化
+Terminal/RenderState）在 zig FFI 内 SIGSEGV。
+
+**证据链**（probes/probe4-7，全部设备实测）：
+- probe5：纯函数 `ghostty_unicode_codepoint_width` 完全正常 -> zig 产码
+  本身可在设备执行
+- probe6：`ghostty_terminal_new` **正确签名**（注意：第一个参数是
+  allocator！早期 probe4 崩溃是探针自己的签名 bug）+ NULL allocator
+  （官方 default 约定）在部分构建上 rc=-1；显式 malloc vtable 则
+  terminal_new 成功
+- probe7：即便 terminal_new 成功，`render_state_update/free` 仍 SIGSEGV
+  @NULL；server 侧三处崩溃点（fullReset / render_state_free /
+  encode_graphics_output）分布在 Terminal、RenderState、kitty graphics
+  三个子系统
+- 已排除：FFI 结构布局（bindgen 32 位重生成）、allocator、TLS、符号缺失、
+  jetsam、-Dcpu 变体、窗口尺寸
+- crash 现场（反汇编）：`strb r1, [r0+0x18]`，r0=NULL；zig 内部调用约定
+  的 sret 走 lr（`add lr, sp, #N` 后直接 bl，bl 覆写 lr）——同源码在
+  64 位全绿，32 位稳定崩，指向 zig 0.16/LLVM arm32 后端的结构传参缺陷
+
+**结论**：kitty graphics 的 FFI 面可以编译期关掉（已做，见 README），
+但 Terminal/RenderState 的核心生命周期也踩同一 zig 缺陷，attach 需要
+上游级修复（zig 修 arm32 ABI，或 ghostty-vt 出 32 位测试/支持）。
+
+**当前可用形态**：官方客户端可 machine add（侧边栏可见、状态正确），
+server 由 launchd 常驻；attach 打开窗格待上游修复。
+
+## 9. 迁移与重建提示（herdr-ipad 仓库内）
+
+- zig 包缓存：仓库 zig-cache/（ZIG_GLOBAL_CACHE_DIR 指向它）
+- wuffs 预编对象：dist/wuffs-armv7s.o（重编用 clang -target
+  armv7s-apple-ios10.3 + kitty 宏集）
+- 归档输出与 RUSTFLAGS 的 link-arg 必须是同一路径：
+  export GHOSTTY_VT_ARCHIVE=<repo>/dist/libghostty-vt.a
+- 伪装层三件套在 device/（uname shim 装到 ~/.local/bin、
+  ssh environment、sshd PermitUserEnvironment yes），
+  **客户端 ssh 必须走开 PermitUserEnvironment 的那个 sshd**（22226）
