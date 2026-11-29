@@ -1,3 +1,5 @@
+# 探针构建产物（2026-11-30 教训：3048 个 target 文件进过历史，filter-repo 清除）
+probes/*/target/
 # 上游源码树与编译产物（由 patches/ + archives/ 重建）。
 # 注意用 /* 形式，否则否定例外不生效。
 herdr-src/*
