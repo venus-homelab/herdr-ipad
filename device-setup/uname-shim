@@ -1,6 +1,37 @@
 #!/bin/sh
-case " $*" in
-  *" -s"*) echo Linux ;;
-  *" -m"*) echo aarch64 ;;
-  *) exec /usr/bin/uname "$@" ;;
+# herdr-ipad platform shim (2026-11-30 self-contained rewrite).
+# Why this exists: the official herdr client detects the remote platform by
+# running uname over ssh and only accepts Linux/aarch64. We answer in-process
+# so the shim never depends on where the real uname lives (iOS keeps it at
+# /bin/uname; the old fallback hardcoded /usr/bin/uname and exited 126).
+# Semantics: POSIX field order (sysname nodename release version machine);
+# composed flags (-sm, -snr...) answer every requested field in one line;
+# -a answers the full Linux-format line; bare uname == uname -s (POSIX);
+# unknown/long options pass through to the real uname.
+flags=
+for arg in "$@"; do
+  case "$arg" in
+    --*) : ;;
+    -*) flags="$flags${arg#-}" ;;
+  esac
+done
+case "$flags" in
+  *a*) echo "Linux ipad 5.10.0-herdr #1 SMP aarch64 GNU/Linux"; exit 0 ;;
 esac
+case "$flags" in
+  "") echo Linux; exit 0 ;;
+esac
+case "$flags" in
+  *[smnrvpio]*) ;;
+  *) exec /bin/uname "$@" ;;
+esac
+out=
+case "$flags" in *s*) out="${out}Linux " ;; esac
+case "$flags" in *n*) out="${out}ipad " ;; esac
+case "$flags" in *r*) out="${out}5.10.0-herdr " ;; esac
+case "$flags" in *v*) out="${out}#1 SMP " ;; esac
+case "$flags" in *m*) out="${out}aarch64 " ;; esac
+case "$flags" in *p*) out="${out}unknown " ;; esac
+case "$flags" in *i*) out="${out}unknown " ;; esac
+case "$flags" in *o*) out="${out}GNU/Linux" ;; esac
+echo "${out% }"
