@@ -21,6 +21,13 @@ server 常驻后台管 PTY，客户端（TUI/手机 App）经 SSH attach。
 | 常驻 | **LaunchDaemon `com.<yourname>.herdrd`**（KeepAlive，mobile 用户）——SSH 会话清理/锁屏杀不死，这是 iOS 后台进程唯一正路 |
 | 实测 | `status server --json` → running / protocol 22 / endpoint_compatible / **detached_server_daemon:true**；跨 SSH 断开存活 |
 
+### uname shim 作用域（2026-11-30 定稿）
+
+伪装只作用于 **ossh(22226) 非交互会话**（`~/.ssh/environment` 注入 PATH，
+herdr bridge 的唯一通道）；dropbear(22) 交互/非交互均为真身 Darwin
+（`~/.profile` 的注入已撤）。shim 本体自足实现（全 flag 精确应答，
+真身在 /bin/uname），见 device-setup/uname-shim。
+
 ## 3. 工具链（仓库第一条 Rust 线）
 
 ```
