@@ -72,24 +72,21 @@ crates.io 走 USTC sparse 镜像（~/.cargo/config.toml）；GitHub release 大�
   iPad shell/工具窗格（7z/git/ffmpeg 等已部署工具）
 - zig 那套补丁绑 0.16.0；herdr 升级需重对
 
-## 7. 重建命令速查
+## 7. 重建命令速查（2026-11-30 起无 zig 版）
 
 ```sh
 cd <repo>/herdr-src
 source ~/.cargo/env
 export SDKROOT=$HOME/ios-tool/iPhoneOS10.3.sdk IPHONEOS_DEPLOYMENT_TARGET=10.3 RUSTUP_TOOLCHAIN=nightly
-export LIBGHOSTTY_VT_SIMD=0
-export ZIG=<repo>/zig/zig          # zig 0.16.0
-export RUSTFLAGS="-C target-feature=-neon -C link-arg=<repo>/libghostty-vt.a"
-export WUFFS_PREBUILT=<repo>/wuffs-armv7s.o
-export IOS_CC_WRAPPER=<本生态>/tools/cc-wrapper.sh
-export DARWIN_AR=<本生态>/tools/darwin-ar
-export ASSEMBLE_SCRIPT=<repo>/assemble-armv7s.sh
-export IOS_SYSROOT=<iPhoneOS SDK> IOS_STUBDIR=<tbd 桩目录> IOS_LD64=<x-ld64>
-export LD_LIBRARY_PATH=<x-ld64 宿主运行库>
+export RUSTFLAGS="-C target-feature=-neon"   # simd-adler32 的 arm32 NEON 问题仍在
+# 链接器走 .cargo/config.toml → scripts/ios-link.sh（rustc→ld64 驱动）
 cargo build -Zbuild-std=panic_abort,core,std --target armv7s-apple-ios --release
+# 检查：cargo check -Zbuild-std=panic_abort,core,std --target armv7s-apple-ios --workspace
 # 部署：cat 流传输 → chmod 755 → chown mobile:mobile → ldid -S
 ```
+
+zig 相关变量（ZIG/WUFFS_PREBUILT/LIBGHOSTTY_VT_SIMD/ASSEMBLE_SCRIPT、
+RUSTFLAGS 的 link-arg）**全部作废**：ghostty-vt 已是纯 Rust crate（见 §10）。
 
 
 ## 8. attach 卡点（2026-11-29 深挖记录，待上游级修复）
@@ -138,3 +135,44 @@ Terminal/RenderState）在 zig FFI 内 SIGSEGV。
 - 伪装层三件套在 device/（uname shim 装到 ~/.local/bin、
   ssh environment、sshd PermitUserEnvironment yes），
   **客户端 ssh 必须走开 PermitUserEnvironment 的那个 sshd**（22226）
+
+## 10. ghostty-vt 重写：zig 内核 → alacritty_terminal（2026-11-30）
+
+**为什么**：§8 的 attach SIGSEGV 根因是 zig 0.16/LLVM arm32 后端的结构传参缺陷
+（64 位同码全绿、32 位稳定崩，zig Debug 建也慢 10-50 倍）。上游不再支持
+arm32，等修复无意义 → 换内核。
+
+**方案**：`crates/ghostty-vt` 全量重写为纯 Rust，内核换
+`alacritty_terminal 0.25`（纯 Rust：vte/bitflags/parking_lot/regex-automata）。
+对外 API 形状保持 FFI 时代表面，herdr 主体零改动。probe8 先行在设备上验证了
+alacritty 的 VT 解析/光标（零崩溃）。
+
+**crate 模块**（已作为一等文件入库，`!herdr-src/crates/ghostty-vt` 例外）：
+- `lib.rs`：Terminal（全部 FFI 时代方法，挂在 alacritty grid 上）+
+  RenderState 快照 + RowIterator/RowIter/RowCells/RowCellIter
+- `input.rs`：KeyEvent/KeyEncoder/MouseEvent/MouseEncoder，真实编码
+  （legacy xterm + kitty CSI-u 子集；SGR/SGR-pixels 鼠标）
+- `ffi.rs`：FFI 时代枚举/常量垫片（GhosttyKey* 等，纯整数别名）
+- `kitty.rs`：KittyImage* 类型（管线在 armv7s 编译期仍禁用）
+- `palette.rs`：xterm-256 调色板 + codepoint 宽度（unicode-width）
+- `pane_graphics_files.rs`：上游原样保留（图形文件存储，herdr re-import）
+
+**关键契约还原**（herdr 侧写死的行为）：
+- `cells.bg_color()/fg_color()` 返回**经快照调色板解析的 RgbColor**；
+  `content_bg_color()` 返回**原始 CellColor**（供 inverse 处理）
+- `RowIter::selection()` 必须返回 `Ok(None)`——herdr 见到 Some 会走
+  fallback 分支（选择渲染是 herdr 自己的状态）
+- `Terminal::write(bytes)` = pty→VT 喂数（无返回值）；响应走
+  write_pty 回调或 take_pty_output
+- `mode_get/set` 用宿主 override 掩码叠加 alacritty 跟踪的位
+- `clear_screen()` 返回 bool；`compress_incremental()` 返回 Unsupported
+
+**相对 zig 后端的功能降级**（全部记录在案，后续可补）：
+1. kitty 图形管线禁用（本就是 SIGSEGV 源，先保 attach）
+2. OSC 7 pwd 不跟踪（alacritty 无此事件）→ cwd 指示器不更新
+3. damage 跟踪粗粒度：每次 update 全量快照、全行 dirty（性能可后补）
+4. 链接：cell 级 hyperlink 走 alacritty；无链接时的词选择用有界空白扫描
+5. 光标 blinking 直接采 alacritty CursorStyle（herdr 的 decscusr 跟踪器并存）
+
+**验证路径**：cargo check 全绿（288→0）→ release 构建 → 设备部署
+（三件套：chmod/chown/ldid -S）→ 官方客户端 attach。
