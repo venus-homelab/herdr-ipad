@@ -3,29 +3,32 @@
 把 [herdr](https://herdr.dev)（terminal workspace manager for AI coding agents，
 Apache-2.0）移植到 iPad4（A6X / armv7s / iOS 10.3.3），并让它以 **machine** 身份
 进入 herdr 生态：官方客户端可以 `machine add` 它、SSH 断开 agent 不死、
-launchd 常驻自愈。
+launchd 常驻自愈、**remote attach + workspace/pane 全功能可用**
+（2026-11-30，Windows 官方客户端实测）。
 
 官方明确不支持这个目标平台（远端仅支持 Linux/macOS on x86_64/aarch64），
-本仓库把整条链撑了起来：**Rust 交叉工具链 → zig 0.16 编译 libghostty-vt →
-32 位 FFI 绑定 → iOS 平台层 → LaunchDaemon 常驻 → uname 伪装层**。
+本仓库把整条链撑了起来：**Rust 交叉工具链 → ghostty-vt 纯 Rust 重写
+（alacritty_terminal 0.25 内核，zig 0.16 FFI 被 32 位 codegen 缺陷逼退）→
+iOS 平台层 → LaunchDaemon 常驻 → uname 伪装层**。
 
 ```
 客户端(官方 herdr) --SSH:22226--> iPad
                                    ├─ uname shim        (Linux/aarch64，过平台门禁)
                                    ├─ herdr server      (armv7s, launchd 常驻 KeepAlive)
+                                   │    └─ crates/ghostty-vt (纯 Rust, 本仓库一等文件)
                                    └─ remote-client-bridge (每连接一个，stdio↔socket)
 ```
 
 ## 仓库结构
 
 ```
-patches/herdr-0.9.5-armv7s-ios.patch   对上游 v0.9.5 的全部源码修改（7 文件）
-overlays/bindings-armv7s.rs            bindgen 以 armv7s target 重生成的 FFI 绑定
-overlays/vendor-patch/                 libc cfg(macos) 问题的本地 fork（num_threads、serial2）
+herdr-src/crates/ghostty-vt/           ★ 纯 Rust VT 内核（一等文件，100% 本仓库代码）
+patches/herdr-0.9.5-armv7s-ios.patch   对上游 v0.9.5 其余源码的全部修改
+overlays/                              zig 时代资产：32 位 FFI 绑定、vendor fork（证据链留存）
 scripts/ios-link.sh                    rustc -> ld64 链接驱动（照抄本生态 cc-wrapper 姿势）
-scripts/assemble-armv7s.sh             libghostty-vt.a 组装（zig 吐汇编 -> clang -> darwin-ar）
-scripts/generate-bindings-32.sh        bindgen 32 位绑定重生成
-probes/hello|probe2|probe3             设备探针：最小可执行 / PTY+UDS+waitpid / AtomicU64 争用
+scripts/attach-smoke-test.py           attach 回归冒烟（pty + marker 回显环回）
+scripts/assemble-armv7s.sh             (历史) zig 汇编组装管线，随重写退役
+probes/probe1..8                       设备探针：工具链 / FFI / zig codegen / alacritty 验证
 device/                                iPad 部署物：LaunchDaemon plist、uname shim、ssh environment、sshd 片段
 docs/herdr.md                          专项文档（补丁逐条说明、踩坑全记录）
 archives/herdr-src.tgz                 上游 v0.9.5 原始源码包（重建 patch 基准用）
@@ -54,42 +57,47 @@ archives/herdr-src.tgz                 上游 v0.9.5 原始源码包（重建 pa
 
 ```sh
 # 0) 前置：本仓库工具链经验出自 ~/ios-armv7-builder 生态（clang+x-ld64+tbd+ldid）
-#    zig 0.16.0 二进制：ziglang.org/download/0.16.0（Linux x86_64 约 55MB）
-#    rustup nightly + rust-src；bindgen-cli 0.72.1
+#    rustup nightly + rust-src（armv7s-apple-ios 是 tier 3，需 -Zbuild-std）
 
-# 1) 拉上游、打补丁
+# 1) 拉上游、打补丁（ghostty-vt crate 会被仓库内的一等文件覆盖）
 curl -LO https://github.com/herdrdev/herdr/archive/refs/tags/v0.9.5.tar.gz
 tar xzf v0.9.5.tar.gz && mv herdr-0.9.5 herdr-src
 cd herdr-src && patch -p1 < ../patches/herdr-0.9.5-armv7s-ios.patch
-#    patch 里两处 <ecosystem> 占位是构建机绝对路径（wuffs 对象 + ios-link.sh
-#    链接器），应用后 sed 成你的本生态路径；.cargo/config.toml 的 linker 同理
+#    patch 里 <ecosystem> 占位是构建机绝对路径（ios-link.sh 链接器），
+#    应用后 sed 成你的本生态路径；.cargo/config.toml 的 linker 同理
+#    ghostty-vt：rm -rf crates/ghostty-vt && cp -r <repo>/herdr-src/crates/ghostty-vt crates/
 
-# 2) 32 位 FFI 绑定（必须，勿用 64 位宿主生成的）
-SDKROOT=/path/to/iPhoneOS.sdk ../scripts/generate-bindings-32.sh
-
-# 3) zig lib 补丁（仅 2 处，lib/std/heap.zig 的 page_size_min/max_default
-#    两个 Apple switch 里各加一行：.arm, .armeb, .thumb, .thumbeb => 4 << 10）
-
-# 4) 构建（环境变量全集见 docs/herdr.md §7）
+# 2) 构建（环境变量全集见 docs/herdr.md §7）
+export SDKROOT=/path/to/iPhoneOS.sdk IPHONEOS_DEPLOYMENT_TARGET=10.3
+export RUSTUP_TOOLCHAIN=nightly RUSTFLAGS="-C target-feature=-neon"
 cargo build -Zbuild-std=panic_abort,core,std --target armv7s-apple-ios --release
 
-# 5) 部署（iOS 铁律：chmod 755 + chown mobile:mobile + ldid -S）
+# 3) 部署（iOS 铁律：chmod 755 + chown mobile:mobile + ldid -S，覆盖必须重签）
 #    LaunchDaemon：device/com.herdrd.plist.example -> /Library/LaunchDaemons/
+
+# 4) 冒烟回归（客户端机上）：python3 scripts/attach-smoke-test.py <ssh-target>
 ```
 
 ## 已知限制
 
 - `RUSTFLAGS -C target-feature=-neon`：simd-adler32 的 arm32 NEON intrinsics
   在 nightly 仍 unstable；性能损失可忽略
-- kitty 图形**编译期整体关闭** + selection 渲染分支在 arm32 跳过：32 位
-  zig FFI 的多个调用点（placement specs / encode output / png 解码回调 /
-  selection bounds）会 SIGSEGV。两项 gate 后，官方客户端 attach 实测稳定
-  （连接存活小时级、workspace/pane 创建成功）
-- **libghostty-vt 以 zig Debug 优化级别组装**：ReleaseFast/ReleaseSafe 的
-  arm32 产码有 codegen 缺陷（SIGSEGV / "reached unreachable"），Debug 正确。
-  性能损失换取正确性；zig std 需打 32 位补丁（Io/Threaded.zig 的 6 处
-  Thread.Id 原子操作 + @ptrCast 对齐，见 zig/lib/std/Io/Threaded.zig，
-  与上游 0.16.0 的差异即补丁）
-- zig 补丁绑 0.16.0；herdr 升级需重对
+- kitty 图形管线编译期关闭（本就是 zig 时代 SIGSEGV 源，先保 attach 稳定）
+- OSC 7 pwd 不跟踪（alacritty 无此事件）→ cwd 指示器不更新
+- 渲染 damage 粗粒度：每次快照全行 dirty；目前实测流畅，卡了再细化
+- 详见 docs/herdr.md §10（重写记录 + 与 zig 后端的功能对照）
+
+## zig 时代的关键认知（历史，已被架构替代）
+
+zig 0.16 的 arm32 路线最终被放弃（ReleaseFast/Debug 均有 32 位 codegen 缺陷，
+attach SIGSEGV），完整踩坑记录见 docs/herdr.md §3-§9：
+对象层损坏、TBD 误判、bindgen 32 位重生成、架构子类型一致性、
+Io/Threaded.zig 六处 32 位补丁。这些教训解释了仓库里的 patches/、
+probes/、zig/ 目录为何存在——它们是替换决策的证据链。
+
+## 其它
+
 - iPad 上没有 coding agents，machine 的价值是统一侧边栏里的 iPad
   shell/工具窗格
+- 不向上游提 issue：设备本身已退役，上游也不会再支持 arm32
+

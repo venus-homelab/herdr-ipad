@@ -1,6 +1,8 @@
 # herdr TUI 移植专项（armv7s iOS 10.3.3）
 
-> 日期：2026-11-29 · 状态：**服务端全链路打通，设备已在跑**
+> 日期：2026-11-29 · 状态：**✅ 完成（2026-11-30）——ghostty-vt 已重写为纯 Rust
+> （alacritty_terminal 内核，见 §10），官方客户端 remote attach +
+> workspace/pane 全功能实测可用（Windows 客户端验收）**
 > 工作区：`tmp/herdr-probe/`（源码 + 补丁 + 组装脚本，未入库）
 
 ## 1. 它是什么、为什么做
