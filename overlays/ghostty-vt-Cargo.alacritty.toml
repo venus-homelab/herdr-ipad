@@ -1,0 +1,14 @@
+[package]
+name = "ghostty-vt"
+version = "0.9.5"
+edition = "2021"
+description = "Rust-native VT state machine for herdr (alacritty_terminal kernel)"
+license = "Apache-2.0"
+
+[dependencies]
+alacritty_terminal = "0.25"
+vte = { version = "0.15", default-features = false, features = ["std", "ansi"] }
+base64 = "0.22"
+tracing = "0.1"
+walkdir = "2"
+libc = "0.2"

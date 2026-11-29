@@ -1,0 +1,13 @@
+[package]
+name = "probe8"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+alacritty_terminal = "0.25"
+
+[target.armv7s-apple-ios]
+linker = "/home/hesper/homelab/herdr-ipad/rust-probe/ios-link.sh"
+
+[profile.release]
+panic = "abort"
