@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.<yourname>.herdrd</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/var/mobile/.local/bin/herdr</string>
+        <string>server</string>
+    </array>
+    <key>UserName</key><string>mobile</string>
+    <key>KeepAlive</key><true/>
+    <key>RunAtLoad</key><true/>
+    <key>WorkingDirectory</key><string>/var/mobile</string>
+    <key>StandardOutPath</key><string>/var/mobile/.config/herdr/herdr-server.log</string>
+    <key>StandardErrorPath</key><string>/var/mobile/.config/herdr/herdr-server.log</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key><string>/var/mobile</string>
+        <key>PATH</key><string>/var/mobile/.local/bin:/usr/bin:/bin</string>
+    </dict>
+</dict>
+</plist>

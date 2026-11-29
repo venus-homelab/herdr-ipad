@@ -1,0 +1,6 @@
+#!/bin/sh
+case " $*" in
+  *" -s"*) echo Linux ;;
+  *" -m"*) echo aarch64 ;;
+  *) exec /usr/bin/uname "$@" ;;
+esac

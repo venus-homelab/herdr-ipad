@@ -1,0 +1,14 @@
+# 上游源码树与编译产物（由 patches/ + archives/ 重建）
+herdr-src/
+# 大工具链与缓存（外部获取，见 README）
+zig/
+zig-cache/
+# 构建产物二进制（部署物，本地构建）
+dist/*.bin
+# 崩溃报告（含设备标识，分析证据本地留存）
+crashes/
+archives/
+rust-probe/
+# 重建产物：assemble 脚本输出，内嵌构建机路径
+dist/libghostty-vt.a
+dist/wuffs-armv7s.o

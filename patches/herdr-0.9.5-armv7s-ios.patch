@@ -1,0 +1,331 @@
+# herdr 0.9.5 -> armv7s-apple-ios (iPad4) port patches
+# Files: crates/ghostty-vt/build.rs, src/platform/fallback.rs,
+#        src/remote/attach.rs, src/kitty_graphics.rs, Cargo.toml,
+#        vendor/libghostty-vt/pkg/wuffs/build.zig, vendor/libghostty-vt/build.zig
+# Note: vendor/libghostty-vt/pkg/wuffs/build.zig contains one ABSOLUTE
+#       path (the cc-wrapper-built wuffs object) - adjust for your host.
+# bindings.rs is regenerated with bindgen 0.72.1 (see scripts/), not patched.
+--- a/crates/ghostty-vt/build.rs
++++ b/crates/ghostty-vt/build.rs
+@@ -12,6 +12,7 @@
+         "x86_64-apple-darwin" => "x86_64-macos",
+         "aarch64-apple-darwin" => "aarch64-macos",
+         "aarch64-apple-ios" => "aarch64-ios",
++        "armv7s-apple-ios" => "arm-ios",
+         "aarch64-apple-ios-sim" => "aarch64-ios-simulator",
+         "x86_64-pc-windows-msvc" => "x86_64-windows-msvc",
+         "aarch64-pc-windows-msvc" => "aarch64-windows-msvc",
+@@ -116,7 +117,45 @@
+     );
+ 
+     let mut lib_dir = zig_prefix.join("lib");
+-    if target.contains("-apple-") {
++    if target == "armv7s-apple-ios" {
++        // zig 0.16 cannot read or write arm32 Mach-O objects (its object layer
++        // is 64-bit only: static archives come out EMPTY and injected objects
++        // trip "failed to parse TBD file"). assemble-armv7s.sh instead has zig
++        // emit TEXT ASSEMBLY (-femit-asm), assembles it with the repo's
++        // cc-wrapper (real Apple-target clang), and merges with the
++        // cc-wrapper-built wuffs object via darwin-ar.
++        let static_dir = out_dir.join("lib");
++        fs::create_dir_all(&static_dir).expect("failed to create libghostty-vt link directory");
++        // fixed path: the archive must be referenced from RUSTFLAGS
++        // (-C link-arg), because cargo:rustc-link-arg set by a *library's*
++        // build script is dropped (it only reaches cdylib/bin link targets).
++        let archive = std::path::PathBuf::from(
++            env::var("GHOSTTY_VT_ARCHIVE").unwrap_or_else(|_| {
++                format!("{}/ios-armv7-builder/tmp/herdr-probe/libghostty-vt.a",
++                        env::var("HOME").expect("HOME"))
++            }),
++        );
++        let script = env::var("ASSEMBLE_SCRIPT").expect("ASSEMBLE_SCRIPT");
++        let status = Command::new("bash")
++            .arg(&script)
++            .env("ZIG", zig)
++            .env("VT_DIR", &vendored_dir)
++            .env("OUT_A", &archive)
++            .env("WUFFS_PREBUILT", env::var("WUFFS_PREBUILT").expect("WUFFS_PREBUILT"))
++            .env("CC", {
++                // repo cc-wrapper; resolved from the build environment
++                env::var("IOS_CC_WRAPPER").expect("IOS_CC_WRAPPER")
++            })
++            .env("DARWIN_AR", {
++                env::var("DARWIN_AR").expect("DARWIN_AR")
++            })
++            .status()
++            .expect("failed to run assemble-armv7s.sh");
++        assert!(status.success(), "assemble-armv7s.sh failed");
++        let meta = fs::metadata(&archive).expect("archive missing");
++        assert!(meta.len() > 1_000_000, "assembled archive suspiciously small: {} bytes", meta.len());
++        lib_dir = static_dir;
++    } else if target.contains("-apple-") {
+         // Apple's linker prefers the sibling dylib for `-l`, so search a directory
+         // holding only the static archive.
+         let static_dir = out_dir.join("lib");
+@@ -129,7 +168,17 @@
+         lib_dir = static_dir;
+     }
+     println!("cargo:rustc-link-search=native={}", lib_dir.display());
+-    if target.contains("windows-msvc") {
++    if target == "armv7s-apple-ios" {
++        // rustc packs rustc-link-lib static archives into the crate rlib with
++        // its GNU-style ar, and that nesting mangles arm32 Mach-O members for
++        // ld64 ("is not mach-o or llvm bitcode"). Hand the Darwin-format
++        // archive to ld64 directly via a link argument instead: absolute path,
++        // no -L/-l search involved.
++        // see note above: RUSTFLAGS -C link-arg carries the archive instead;
++        // its path is fixed (GHOSTTY_VT_ARCHIVE / tmp/herdr-probe), so the
++        // link-search machinery is bypassed entirely for this target.
++    println!("cargo:warning=ghostty-vt archive assembled (linked via RUSTFLAGS link-arg)");
++    } else if target.contains("windows-msvc") {
+         println!("cargo:rustc-link-lib=static=ghostty-vt-static");
+     } else {
+         println!("cargo:rustc-link-lib=static=ghostty-vt");
+--- a/src/platform/fallback.rs
++++ b/src/platform/fallback.rs
+@@ -1,10 +1,86 @@
+-use std::path::PathBuf;
++use std::path::{Path, PathBuf};
+ use std::process::Command;
+ 
+ use super::{ClipboardImage, ForegroundJob, Signal};
+ 
+ #[cfg(unix)]
+-pub(crate) use super::unix_common::set_default_plugin_pane_pwd;
++pub(crate) use super::unix_common::{
++    set_default_plugin_pane_pwd, shutdown_client_stream, wait_client_stream_readable,
++    write_client_stream, ClientStreamReader,
++};
++
++pub(crate) fn config_file_link_count(path: &Path) -> std::io::Result<u64> {
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::MetadataExt;
++        Ok(std::fs::metadata(path)?.nlink())
++    }
++    #[cfg(not(unix))]
++    {
++        let _ = path;
++        Err(std::io::Error::new(
++            std::io::ErrorKind::Unsupported,
++            "config hard-link counts require Unix metadata",
++        ))
++    }
++}
++
++pub(crate) fn check_config_write_target(_target: &Path) -> std::io::Result<()> {
++    // As on the other Unix backends, replacement needs no OS-specific recovery step.
++    Ok(())
++}
++
++pub(crate) fn write_existing_config(_target: &Path, _contents: &[u8]) -> std::io::Result<bool> {
++    // Returning false selects the caller's atomic temporary-file/rename path.
++    Ok(false)
++}
++
++pub(crate) fn create_config_temporary(path: &Path, private: bool) -> std::io::Result<std::fs::File> {
++    let mut options = std::fs::OpenOptions::new();
++    options.write(true).create_new(true);
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::OpenOptionsExt;
++        // Unlike macOS's filesec ACL path, this iOS fallback stays on the BSD
++        // layer. O_EXCL plus 0600 protects private staging files from creation.
++        options.mode(if private { 0o600 } else { 0o666 });
++    }
++    options.open(path)
++}
++
++pub(crate) fn write_config_temporary(
++    source: Option<&Path>,
++    temporary: &Path,
++    contents: &[u8],
++) -> std::io::Result<()> {
++    use std::io::Write as _;
++
++    let mut output = std::fs::OpenOptions::new()
++        .write(true)
++        .truncate(true)
++        .open(temporary)?;
++    if let Some(source) = source {
++        let input = std::fs::File::open(source)?;
++        let metadata = input.metadata()?;
++        #[cfg(unix)]
++        {
++            use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
++
++            let current = output.metadata()?;
++            if (metadata.uid(), metadata.gid()) != (current.uid(), current.gid())
++                && unsafe { libc::fchown(output.as_raw_fd(), metadata.uid(), metadata.gid()) } != 0
++            {
++                return Err(std::io::Error::last_os_error());
++            }
++        }
++        // This fallback preserves BSD ownership and mode, but deliberately does
++        // not use macOS filesec/fcopyfile to copy extended ACL/xattr metadata.
++        // Restore permissions before writing, then let the caller rename atomically.
++        output.set_permissions(metadata.permissions())?;
++    }
++    output.write_all(contents)?;
++    output.sync_all()
++}
+ 
+ #[cfg(not(unix))]
+ pub(crate) fn set_default_plugin_pane_pwd(
+@@ -190,12 +266,27 @@
+     ))
+ }
+ 
+-/// Unsupported platform stub.
+-pub fn detach_server_daemon_command(_command: &mut Command) {}
++/// Detach the server daemon from the controlling terminal: setsid in the
++/// pre-exec of the spawned process, same semantics as the linux/macos
++/// backends (platform/mod.rs). iOS has the full BSD layer for this, and
++/// without it the SSH session's SIGHUP reaps the server on disconnect.
++pub fn detach_server_daemon_command(command: &mut Command) {
++    use std::os::unix::process::CommandExt;
++
++    unsafe {
++        command.pre_exec(|| {
++            if libc::setsid() < 0 {
++                return Err(std::io::Error::last_os_error());
++            }
++            Ok(())
++        });
++    }
++}
+ 
+-/// Unsupported platform stub.
++/// True when this process is its own session leader, i.e. it was spawned
++/// through detach_server_daemon_command (getsid(0) == getpid()).
+ pub fn current_process_is_detached_server_daemon() -> bool {
+-    false
++    unsafe { libc::getsid(0) == libc::getpid() }
+ }
+ 
+ pub(crate) fn available_pane_shell(_child_pid: u32) -> Option<String> {
+@@ -217,6 +308,13 @@
+     None
+ }
+ 
++#[cfg(unix)]
++pub fn foreground_process_group_id_for_tty_fd(fd: std::os::fd::RawFd) -> Option<u32> {
++    // iOS provides the BSD termios API, so no Darwin proc_* or Mach call is needed.
++    let pgid = unsafe { libc::tcgetpgrp(fd) };
++    (pgid > 0).then_some(pgid as u32)
++}
++
+ /// Unsupported platform stub.
+ pub fn process_cwd(_pid: u32) -> Option<PathBuf> {
+     None
+--- a/src/remote/attach.rs
++++ b/src/remote/attach.rs
+@@ -296,6 +296,10 @@
+         let arch = match arch.trim() {
+             "x86_64" | "amd64" => "x86_64",
+             "aarch64" | "arm64" => "aarch64",
++            // 32-bit Apple ARM devices (A6/A6X era: iPad4 etc.) report their
++            // machine identifier ("iPad3,4") from uname -m instead of an arch.
++            s if s.starts_with("iPad") || s.starts_with("iPhone") => "armv7s",
++            "armv7s" | "armv7" | "arm" => "armv7s",
+             _ => return None,
+         };
+         Some(Self { os, arch })
+--- a/src/kitty_graphics.rs
++++ b/src/kitty_graphics.rs
+@@ -293,6 +293,21 @@
+     }
+ }
+ 
++// armv7s iOS port: the kitty graphics placement path SIGSEGVs inside the
++// 32-bit zig FFI (ghostty Terminal.fullReset) the moment a client attaches.
++// Text rendering is unaffected; simply report no image placements.
++#[cfg(all(target_arch = "arm", target_os = "ios"))]
++fn collect_visible_placements(
++    _app: &AppState,
++    _terminal_runtimes: &TerminalRuntimeRegistry,
++    _surface: crate::ui::TabSurfaceView<'_>,
++    _cell_size: HostCellSize,
++    _delivered_images: &HashMap<HostSourceKey, ImageSignature>,
++) -> Vec<HostPlacement> {
++    Vec::new()
++}
++
++#[cfg(not(all(target_arch = "arm", target_os = "ios")))]
+ fn collect_visible_placements(
+     app: &AppState,
+     terminal_runtimes: &TerminalRuntimeRegistry,
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -55,6 +55,8 @@
+ 
+ [patch.crates-io]
+ portable-pty = { path = "vendor/portable-pty" }
++num_threads = { path = "../vendor-patch/num_threads" }
++serial2 = { path = "../vendor-patch/serial2" }
+ 
+ [target.'cfg(target_os = "linux")'.dependencies]
+ # logind's delay inhibitor lets the server save before host shutdown kills panes.
+@@ -92,3 +94,6 @@
+     "Win32_UI_Shell",
+     "Win32_UI_WindowsAndMessaging",
+ ] }
++
++# armv7s-apple-ios port: libc gates mach_task_self behind cfg(macos);
++# point num_threads at a local fork that declares mach_task_self_ directly.
+--- a/vendor/libghostty-vt/pkg/wuffs/build.zig
++++ b/vendor/libghostty-vt/pkg/wuffs/build.zig
+@@ -88,10 +88,23 @@
+ 
+         if (b.lazyDependency("wuffs", .{})) |wuffs_dep| {
+             wuffs_c.addIncludePath(wuffs_dep.path("release/c"));
+-            wuffs_c.mod.addCSourceFile(.{
+-                .file = wuffs_dep.path("release/c/wuffs-v0.4.c"),
+-                .flags = flags.items,
+-            });
++            // armv7s-apple-ios: zig's clang wrapper emits -mabi=/-mfloat-abi=
++            // which Apple targets reject. Compile wuffs-v0.4.c out-of-band with
++            // the repo's cc-wrapper and link the prebuilt object instead.
++            // armv7s-apple-ios: zig's clang wrapper emits -mabi=/-mfloat-abi=
++            // which Apple 32-bit targets reject; wuffs-v0.4.c is prebuilt with
++            // the repo's cc-wrapper and linked directly. Other targets keep the
++            // in-tree C compile.
++            const apple_arm32 =
++                target.result.cpu.arch == .arm and target.result.os.tag.isDarwin();
++            if (apple_arm32) {
++                wuffs_c.mod.addObjectFile(.{ .cwd_relative = "<ecosystem>/tmp/herdr-probe/wuffs-armv7s.o" });
++            } else {
++                wuffs_c.mod.addCSourceFile(.{
++                    .file = wuffs_dep.path("release/c/wuffs-v0.4.c"),
++                    .flags = flags.items,
++                });
++            }
+         }
+ 
+         module.addImport("wuffs_c", wuffs_c.mod);
+--- a/vendor/libghostty-vt/build.zig
++++ b/vendor/libghostty-vt/build.zig
+@@ -136,6 +136,15 @@
+         }
+         if (native_freestanding) break :shared null;
+ 
++        // arm32 Apple (armv7s iOS): zig's Mach-O linker cannot produce a dylib
++        // from 32-bit arm objects (and no arm32 libSystem.tbd exists); the
++        // static archive below is all the Rust side links.
++        if (config.target.result.cpu.arch == .arm and
++            config.target.result.os.tag.isDarwin())
++        {
++            break :shared null;
++        }
++
+         break :shared try buildpkg.GhosttyLibVt.initShared(
+             b,
+             &mod,
+--- a/.cargo/config.toml
++++ b/.cargo/config.toml
+@@ -1,2 +1,5 @@
+ [target.x86_64-pc-windows-msvc]
+ rustflags = ["-C", "target-feature=+crt-static"]
++
++[target.armv7s-apple-ios]
++linker = "<ecosystem>/tmp/rust-probe/ios-link.sh"

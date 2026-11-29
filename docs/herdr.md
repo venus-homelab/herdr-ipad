@@ -1,0 +1,92 @@
+# herdr TUI 移植专项（armv7s iOS 10.3.3）
+
+> 日期：2026-11-29 · 状态：**服务端全链路打通，设备已在跑**
+> 工作区：`tmp/herdr-probe/`（源码 + 补丁 + 组装脚本，未入库）
+
+## 1. 它是什么、为什么做
+
+herdr（herdr.dev，Apache-2.0，Rust）是为 coding agents 设计的终端复用器：
+server 常驻后台管 PTY，客户端（TUI/手机 App）经 SSH attach。
+目标是让 iPad4 以 **machine** 身份进入 herdr 侧边栏——
+官方明确不支持（"Linux/macOS on x86_64/aarch64, or Windows on x86_64"），
+本专项把它撑起来。
+
+## 2. 设备侧最终形态
+
+| 项 | 值 |
+|---|---|
+| 二进制 | `/var/mobile/.local/bin/herdr`（armv7s Mach-O，28MB，已 ldid -S） |
+| 常驻 | **LaunchDaemon `com.<yourname>.herdrd`**（KeepAlive，mobile 用户）——SSH 会话清理/锁屏杀不死，这是 iOS 后台进程唯一正路 |
+| 实测 | `status server --json` → running / protocol 22 / endpoint_compatible / **detached_server_daemon:true**；跨 SSH 断开存活 |
+
+## 3. 工具链（仓库第一条 Rust 线）
+
+```
+rustup nightly 1.102 + rust-src → -Zbuild-std（armv7s-apple-ios 是 tier 3）
+链接器：rust-probe/ios-link.sh（照抄 cc-wrapper 姿势：直调 x-ld64，
+        -arch armv7s -platform_version ios 10.3 -undefined dynamic_lookup -lSystem tbd）
+crates.io 走 USTC sparse 镜像（~/.cargo/config.toml）；GitHub release 大件走 本机 socks5 代理（详见私有配置）
+```
+设备探针三连：hello → PTY/UDS/waitpid（probe2）→ AtomicU64 四线程争用（probe3），
+全部 ldid 三件套后实测通过。**armv7s 的 64 位原子是内联指令，无 libcalls。**
+
+## 4. 源码补丁清单（全部在 herdr-src）
+
+1. `crates/ghostty-vt/build.rs`：zig_target 映射加 armv7s → `arm-ios`；
+   wuffs/wuffs 归档走 assemble-armv7s.sh（见下）
+2. `vendor/libghostty-vt/pkg/wuffs/build.zig`：arm+Darwin 时跳过 zig 编 C，
+   链接 cc-wrapper 预编的 wuffs 对象（zig 的 clang wrapper 对 Apple 32 位
+   传 `-mabi=`，Apple 目标拒收）
+3. `vendor/libghostty-vt/build.zig`：arm32 Apple 跳过 dylib（只产 static）
+4. **`assemble-armv7s.sh`（核心）**：zig 0.16 的 arm32 Mach-O 对象读写完全未实现
+   （静态归档静默产空壳、注入对象报 "failed to parse TBD"）。
+   出路：`zig build --verbose` 抓权威模块命令行 → 改 `build-obj
+   -fno-emit-bin -femit-asm` 吐 40MB 汇编文本 → clang(-target armv7s) 组装
+   → darwin-ar 合并 wuffs 对象。汇编没有格式版本陷阱。
+5. zig 安装目录 `lib/std/heap.zig`：page_size_min/max 的 Apple switch 加 arm=4K
+6. 依赖补丁：simd-adler32（RUSTFLAGS -C target-feature=-neon，arm32 NEON
+   intrinsics 在 nightly 仍 unstable）、num_threads/serial2（libc 的
+   cfg(macos) API → 本地 vendor fork，mach_task_self_ 直接声明）
+7. `crates/ghostty-vt/src/bindings.rs`：删除 63 个 bindgen 64 位布局断言
+8. `src/platform/fallback.rs`：iOS 命中的平台桩——补 11 个 server 必需函数
+   （client stream 读写、配置原子写、tcgetpgrp），**detach 改真实现**
+   （pre_exec setsid + getsid(0)==pid 检测）；无 SIGHUP 免疫时 SSH 断开会
+   收割 server——配合 LaunchDaemon 后由 launchd 直接管理，问题消解
+9. `src/remote/attach.rs`：客户端平台白名单收 `iPad*/iPhone*` 前缀与
+   armv7s（iPad 的 `uname -m` 报机器标识 "iPad3,4"，不是架构）
+
+## 5. 客户端侧（另一台机器）
+
+- 用本仓库编出的 patched 客户端（x86_64-linux，`herdr-src/target/release/herdr`）
+  替换官方 0.9.5——白名单 patch 是 hard requirement，否则 uname 检查先行拒绝
+- `~/.ssh/config` 配 iPad 别名（dropbear:22 / ossh:22226 均可）
+- `herdr machine add ipad --label "ipad4"` 或 `herdr --remote ipad`
+- 发现路径命中设备上已装的二进制（`/var/mobile/.local/bin/herdr` 在
+  Darwin 候选表里），不会触发下载（macos-armv7s 的 release asset 不存在）
+
+## 6. 已知限制
+
+- RUSTFLAGS 关了 NEON（simd-adler32 的 arm32 NEON intrinsics 问题），
+  性能损失可忽略（A6X 单核）
+- 设备端无 coding agents，iPad machine 的价值 = 统一侧边栏里的
+  iPad shell/工具窗格（7z/git/ffmpeg 等已部署工具）
+- zig 那套补丁绑 0.16.0；herdr 升级需重对
+
+## 7. 重建命令速查
+
+```sh
+cd <repo>/herdr-src
+source ~/.cargo/env
+export SDKROOT=$HOME/ios-tool/iPhoneOS10.3.sdk IPHONEOS_DEPLOYMENT_TARGET=10.3 RUSTUP_TOOLCHAIN=nightly
+export LIBGHOSTTY_VT_SIMD=0
+export ZIG=<repo>/zig/zig          # zig 0.16.0
+export RUSTFLAGS="-C target-feature=-neon -C link-arg=<repo>/libghostty-vt.a"
+export WUFFS_PREBUILT=<repo>/wuffs-armv7s.o
+export IOS_CC_WRAPPER=<本生态>/tools/cc-wrapper.sh
+export DARWIN_AR=<本生态>/tools/darwin-ar
+export ASSEMBLE_SCRIPT=<repo>/assemble-armv7s.sh
+export IOS_SYSROOT=<iPhoneOS SDK> IOS_STUBDIR=<tbd 桩目录> IOS_LD64=<x-ld64>
+export LD_LIBRARY_PATH=<x-ld64 宿主运行库>
+cargo build -Zbuild-std=panic_abort,core,std --target armv7s-apple-ios --release
+# 部署：cat 流传输 → chmod 755 → chown mobile:mobile → ldid -S
+```
