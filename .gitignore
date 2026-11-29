@@ -1,5 +1,12 @@
-# 上游源码树与编译产物（由 patches/ + archives/ 重建）
-herdr-src/
+# 上游源码树与编译产物（由 patches/ + archives/ 重建）。
+# 注意用 /* 形式，否则否定例外不生效。
+herdr-src/*
+# 例外：ghostty-vt crate 已 100% 重写为自有代码（alacritty_terminal 内核），
+# 作为一等文件入库；其余上游树仍走 patches/ 重建。
+!herdr-src/crates
+herdr-src/crates/*
+!herdr-src/crates/ghostty-vt
+!herdr-src/Cargo.lock
 # 大工具链与缓存（外部获取，见 README）
 zig/
 zig-cache/
