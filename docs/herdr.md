@@ -118,8 +118,15 @@ Terminal/RenderState）在 zig FFI 内 SIGSEGV。
 但 Terminal/RenderState 的核心生命周期也踩同一 zig 缺陷，attach 需要
 上游级修复（zig 修 arm32 ABI，或 ghostty-vt 出 32 位测试/支持）。
 
-**当前可用形态**：官方客户端可 machine add（侧边栏可见、状态正确），
-server 由 launchd 常驻；attach 打开窗格待上游修复。
+**修复（2026-11-29 深夜，commit dbaa20e）**：三处绕行后 attach 稳定——
+① kitty graphics 编译期关闭（zig feature gate + Rust 注册早退）；
+② selection 渲染分支 arm32 跳过（render.zig comptime break）；
+③ REMOTE_BRIDGE_IDLE_TIMEOUT_SUPPORTED 加 ios（bridge 不再拒
+   --idle-timeout-v1）；外加 zig std Io/Threaded.zig 6 处 32 位补丁 +
+   **libghostty-vt 改用 zig Debug 优化级别组装**（ReleaseFast/ReleaseSafe
+   的 arm32 产码有 codegen 缺陷，Debug 正确——正确性换性能）。
+**实测**：官方客户端 attach 连接存活小时级、workspace/pane 创建成功、
+零崩溃。当前可用形态：machine add + attach + workspace/pane 全通。
 
 ## 9. 迁移与重建提示（herdr-ipad 仓库内）
 

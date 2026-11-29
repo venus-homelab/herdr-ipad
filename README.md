@@ -81,9 +81,15 @@ cargo build -Zbuild-std=panic_abort,core,std --target armv7s-apple-ios --release
 
 - `RUSTFLAGS -C target-feature=-neon`：simd-adler32 的 arm32 NEON intrinsics
   在 nightly 仍 unstable；性能损失可忽略
-- kitty 图形**编译期整体关闭**（zig feature gate + Rust 注册早退）：32 位
-  zig FFI 的图形路径（placement specs / encode output / png 解码回调）会
-  SIGSEGV，文本渲染与官方客户端 attach 实测稳定
+- kitty 图形**编译期整体关闭** + selection 渲染分支在 arm32 跳过：32 位
+  zig FFI 的多个调用点（placement specs / encode output / png 解码回调 /
+  selection bounds）会 SIGSEGV。两项 gate 后，官方客户端 attach 实测稳定
+  （连接存活小时级、workspace/pane 创建成功）
+- **libghostty-vt 以 zig Debug 优化级别组装**：ReleaseFast/ReleaseSafe 的
+  arm32 产码有 codegen 缺陷（SIGSEGV / "reached unreachable"），Debug 正确。
+  性能损失换取正确性；zig std 需打 32 位补丁（Io/Threaded.zig 的 6 处
+  Thread.Id 原子操作 + @ptrCast 对齐，见 zig/lib/std/Io/Threaded.zig，
+  与上游 0.16.0 的差异即补丁）
 - zig 补丁绑 0.16.0；herdr 升级需重对
 - iPad 上没有 coding agents，machine 的价值是统一侧边栏里的 iPad
   shell/工具窗格

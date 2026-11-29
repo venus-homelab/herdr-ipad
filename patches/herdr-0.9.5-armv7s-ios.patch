@@ -232,6 +232,17 @@
  /// Unsupported platform stub.
  pub fn process_cwd(_pid: u32) -> Option<PathBuf> {
      None
+--- a/src/platform/mod.rs
++++ b/src/platform/mod.rs
+@@ -416,7 +416,7 @@
+ }
+ 
+ pub(crate) const REMOTE_BRIDGE_IDLE_TIMEOUT_SUPPORTED: bool =
+-    cfg!(any(target_os = "linux", target_os = "macos"));
++    cfg!(any(target_os = "linux", target_os = "macos", target_os = "ios"));
+ 
+ #[cfg(unix)]
+ mod remote_bridge;
 --- a/src/remote/attach.rs
 +++ b/src/remote/attach.rs
 @@ -296,6 +296,10 @@
@@ -343,16 +354,20 @@
          break :shared try buildpkg.GhosttyLibVt.initShared(
              b,
              &mod,
---- a/vendor/libghostty-vt/src/terminal/build_options.zig
-+++ b/vendor/libghostty-vt/src/terminal/build_options.zig
-@@ -273,6 +273,10 @@
-     /// feature setting.
-     pub fn kittyGraphics(self: Options, target: std.Target) bool {
-         if (target.os.tag == .freestanding) return false;
-+        // arm32 Apple port: the kitty graphics FFI surface (placement specs,
-+        // encode output, render-state image storage) SIGSEGVs on 32-bit
-+        // pointers; text rendering is unaffected and clients degrade to text.
-+        if (target.cpu.arch == .arm and target.os.tag.isDarwin()) return false;
-         return self.features.kitty_graphics;
-     }
+--- a/vendor/libghostty-vt/src/terminal/render.zig
++++ b/vendor/libghostty-vt/src/terminal/render.zig
+@@ -665,6 +665,14 @@
+         // we can cache.
+         if (s.selection) |*sel| selection: {
+             @branchHint(.unlikely);
++            // arm32-ios port: selection rendering crashes in the 32-bit
++            // zig codegen (NULL store into the row-sel bounds array).
++            // comptime-known on this target, optimized away elsewhere.
++            if (comptime @import("builtin").cpu.arch == .arm and
++                @import("builtin").os.tag == .ios)
++            {
++                break :selection;
++            }
  
+             // Populate our selection cache to avoid some expensive
+             // recalculation.
