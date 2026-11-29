@@ -81,8 +81,9 @@ cargo build -Zbuild-std=panic_abort,core,std --target armv7s-apple-ios --release
 
 - `RUSTFLAGS -C target-feature=-neon`：simd-adler32 的 arm32 NEON intrinsics
   在 nightly 仍 unstable；性能损失可忽略
-- kitty 图形放置在 iOS 上上报为空（`collect_visible_placements` 早退）——
-  32 位 zig FFI 的同族崩溃点，文本渲染不受影响
+- kitty 图形**编译期整体关闭**（zig feature gate + Rust 注册早退）：32 位
+  zig FFI 的图形路径（placement specs / encode output / png 解码回调）会
+  SIGSEGV，文本渲染与官方客户端 attach 实测稳定
 - zig 补丁绑 0.16.0；herdr 升级需重对
 - iPad 上没有 coding agents，machine 的价值是统一侧边栏里的 iPad
   shell/工具窗格

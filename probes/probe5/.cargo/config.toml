@@ -1,0 +1,2 @@
+[target.armv7s-apple-ios]
+linker = "/home/hesper/homelab/herdr-ipad/rust-probe/ios-link.sh"

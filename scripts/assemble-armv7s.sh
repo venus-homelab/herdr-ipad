@@ -23,9 +23,10 @@ cd "$VT_DIR"
 
 # 1. verbose zig build to capture the authoritative module command line for
 #    the static lib (its -M/--dep sequence is generated, not hand-writable).
+OPT="${OPTIMIZE:-ReleaseFast}"
 env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy ZIG="$ZIG" \
   ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache \
-  "$ZIG" build --prefix "$TMP/prefix" -Demit-lib-vt -Doptimize=ReleaseFast \
+  "$ZIG" build --prefix "$TMP/prefix" -Demit-lib-vt -Doptimize="$OPT" \
   -Dsimd=false -Dtarget=arm-ios \
   -Dversion-string="$(tr -d '\n' < VERSION)" -Demit-xcframework=false \
   --verbose 2>&1 | grep 'build-lib' | grep -- '-static' | tail -1 > "$TMP/raw.txt"

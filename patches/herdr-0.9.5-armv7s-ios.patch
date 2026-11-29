@@ -1,10 +1,8 @@
 # herdr 0.9.5 -> armv7s-apple-ios (iPad4) port patches
-# Files: crates/ghostty-vt/build.rs, src/platform/fallback.rs,
-#        src/remote/attach.rs, src/kitty_graphics.rs, Cargo.toml,
-#        vendor/libghostty-vt/pkg/wuffs/build.zig, vendor/libghostty-vt/build.zig
-# Note: vendor/libghostty-vt/pkg/wuffs/build.zig contains one ABSOLUTE
-#       path (the cc-wrapper-built wuffs object) - adjust for your host.
-# bindings.rs is regenerated with bindgen 0.72.1 (see scripts/), not patched.
+# Applies to upstream v0.9.5 tarball with: patch -p1
+# NOTE: two <ecosystem> placeholders in .cargo/config.toml and
+#       vendor/libghostty-vt/pkg/wuffs/build.zig must be sed'd to the
+#       local ios-armv7-builder ecosystem paths after applying.
 --- a/crates/ghostty-vt/build.rs
 +++ b/crates/ghostty-vt/build.rs
 @@ -12,6 +12,7 @@
@@ -81,6 +79,22 @@
          println!("cargo:rustc-link-lib=static=ghostty-vt-static");
      } else {
          println!("cargo:rustc-link-lib=static=ghostty-vt");
+--- a/crates/ghostty-vt/src/lib.rs
++++ b/crates/ghostty-vt/src/lib.rs
+@@ -1072,6 +1072,13 @@
+     }
+ 
+     pub fn enable_kitty_graphics(&mut self) -> Result<(), Error> {
++        // armv7s iOS: the png decode callback crosses the 32-bit zig<->Rust
++        // FFI boundary and SIGSEGVs during render_state_free (adam7 iteration
++        // on a mis-mapped image). Keep kitty graphics disabled on this port;
++        // text rendering is unaffected and clients degrade gracefully.
++        if cfg!(all(target_arch = "arm", target_os = "ios")) {
++            return Ok(());
++        }
+         install_png_decoder_once();
+         let storage_limit = KITTY_IMAGE_STORAGE_LIMIT_BYTES;
+         let enable_medium = true;
 --- a/src/platform/fallback.rs
 +++ b/src/platform/fallback.rs
 @@ -1,10 +1,86 @@
@@ -261,8 +275,8 @@
  
  [patch.crates-io]
  portable-pty = { path = "vendor/portable-pty" }
-+num_threads = { path = "../vendor-patch/num_threads" }
-+serial2 = { path = "../vendor-patch/serial2" }
++num_threads = { path = "../overlays/vendor-patch/num_threads" }
++serial2 = { path = "../overlays/vendor-patch/serial2" }
  
  [target.'cfg(target_os = "linux")'.dependencies]
  # logind's delay inhibitor lets the server save before host shutdown kills panes.
@@ -273,6 +287,14 @@
 +
 +# armv7s-apple-ios port: libc gates mach_task_self behind cfg(macos);
 +# point num_threads at a local fork that declares mach_task_self_ directly.
+--- a/.cargo/config.toml
++++ b/.cargo/config.toml
+@@ -1,2 +1,5 @@
+ [target.x86_64-pc-windows-msvc]
+ rustflags = ["-C", "target-feature=+crt-static"]
++
++[target.armv7s-apple-ios]
++linker = "/home/hesper/homelab/herdr-ipad/rust-probe/ios-link.sh"
 --- a/vendor/libghostty-vt/pkg/wuffs/build.zig
 +++ b/vendor/libghostty-vt/pkg/wuffs/build.zig
 @@ -88,10 +88,23 @@
@@ -293,7 +315,7 @@
 +            const apple_arm32 =
 +                target.result.cpu.arch == .arm and target.result.os.tag.isDarwin();
 +            if (apple_arm32) {
-+                wuffs_c.mod.addObjectFile(.{ .cwd_relative = "<ecosystem>/tmp/herdr-probe/wuffs-armv7s.o" });
++                wuffs_c.mod.addObjectFile(.{ .cwd_relative = "/home/hesper/homelab/herdr-ipad/dist/wuffs-armv7s.o" });
 +            } else {
 +                wuffs_c.mod.addCSourceFile(.{
 +                    .file = wuffs_dep.path("release/c/wuffs-v0.4.c"),
@@ -321,11 +343,16 @@
          break :shared try buildpkg.GhosttyLibVt.initShared(
              b,
              &mod,
---- a/.cargo/config.toml
-+++ b/.cargo/config.toml
-@@ -1,2 +1,5 @@
- [target.x86_64-pc-windows-msvc]
- rustflags = ["-C", "target-feature=+crt-static"]
-+
-+[target.armv7s-apple-ios]
-+linker = "<ecosystem>/tmp/rust-probe/ios-link.sh"
+--- a/vendor/libghostty-vt/src/terminal/build_options.zig
++++ b/vendor/libghostty-vt/src/terminal/build_options.zig
+@@ -273,6 +273,10 @@
+     /// feature setting.
+     pub fn kittyGraphics(self: Options, target: std.Target) bool {
+         if (target.os.tag == .freestanding) return false;
++        // arm32 Apple port: the kitty graphics FFI surface (placement specs,
++        // encode output, render-state image storage) SIGSEGVs on 32-bit
++        // pointers; text rendering is unaffected and clients degrade to text.
++        if (target.cpu.arch == .arm and target.os.tag.isDarwin()) return false;
+         return self.features.kitty_graphics;
+     }
+ 
