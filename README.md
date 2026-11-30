@@ -31,7 +31,7 @@ scripts/assemble-armv7s.sh             (历史) zig 汇编组装管线，随重�
 probes/probe1..8                       设备探针：工具链 / FFI / zig codegen / alacritty 验证
 device/                                iPad 部署物：LaunchDaemon plist、uname shim、ssh environment、sshd 片段
 docs/herdr.md                          专项文档（补丁逐条说明、踩坑全记录）
-archives/herdr-src.tgz                 上游 v0.9.5 原始源码包（重建 patch 基准用）
+archives/zig32-patches/                zig32 补丁留存（Threaded.zig 6 处 + heap.zig 2 处，全文）
 ```
 
 ## 关键认知（为什么每一步长这样）

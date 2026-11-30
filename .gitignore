@@ -16,7 +16,9 @@ zig-cache/
 dist/*.bin
 # 崩溃报告（含设备标识，分析证据本地留存）
 crashes/
-archives/
+# 归档目录默认不入库；例外：zig32 补丁留存（纯文本，重建 zig 路线用）
+archives/*
+!archives/zig32-patches
 rust-probe/
 # 重建产物：assemble 脚本输出，内嵌构建机路径
 dist/libghostty-vt.a
