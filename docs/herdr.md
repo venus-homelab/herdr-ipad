@@ -226,7 +226,10 @@ JS 运行时路线（跑 Claude Code）与 Rust agent CLI 路线。
   状态是一票否决点。与 Node（V8 无 iOS target，nodejs-mobile 补丁停在
   Node 10/12）同量级大工程（5-10 天当量，月内），投入产出比不成立。
   仓库 945M 源码已清理。
-- **codex（进行中）**：OpenAI 的 Rust agent CLI——openssl 仅 musl 激活
+- **codex（可行性实证，暂缓于构建内存）**：OpenAI 的 Rust agent CLI——
+  830/831 编译单元在 armv7s 通过（全部 C 库含 aws-lc/ring/tree-sitter 编过），
+  唯一剩余 codex-core 单 crate rustc 峰值 2.6G 超构建机 3G 内存。
+  全部补丁与恢复方案已归档：github.com/venus-homelab/codex-ipad——openssl 仅 musl 激活
   （armv7s 走 rustls），C 依赖仅 tree-sitter 系（apply-patch/shell-command
   两个 crate，cc 交叉环境现成）。cargo check 跑通后即部署试点。
 - **Claude Code**：Node 生态，iPad 本地跑不动——继续走"宿主机跑 agent、
