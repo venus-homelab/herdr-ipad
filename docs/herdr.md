@@ -213,3 +213,21 @@ diff 基准后残影消失，因此因果指向重启而非 login 本身。
 自洽（probe9），没对照调用方约定。修法：scroll_viewport_delta 取反桥接；
 scroll_viewport_row 与公共 delta 解耦（alacritty 原生 offset 空间直算）。
 **教训**：移植 FFI 函数时逐个对照**调用方的符号约定**，行为自洽 ≠ 语义正确。
+
+## 13. iPad 本地 agent 路线决策（2026-12-01）
+
+**背景**：herdr 的定位是 agent 工作区，但设备上还没有 agent 本体。评估了
+JS 运行时路线（跑 Claude Code）与 Rust agent CLI 路线。
+
+- **bun（已放弃）**：新版确实 Rust 化（GitHub 语言统计 Rust 92.5M 居首，
+  Zig 归零），但 JS 引擎**仍是 C++ WebKit JavaScriptCore**（vendor 构建期
+  checkout，boringssl/libuv/lsquic/tinycc/yarr 等 10 个 C 底座陪绑）。
+  armv7s 需要编 JSC——WebKit 官方早已放弃 32 位 ARM，fork 的 32 位支持
+  状态是一票否决点。与 Node（V8 无 iOS target，nodejs-mobile 补丁停在
+  Node 10/12）同量级大工程（5-10 天当量，月内），投入产出比不成立。
+  仓库 945M 源码已清理。
+- **codex（进行中）**：OpenAI 的 Rust agent CLI——openssl 仅 musl 激活
+  （armv7s 走 rustls），C 依赖仅 tree-sitter 系（apply-patch/shell-command
+  两个 crate，cc 交叉环境现成）。cargo check 跑通后即部署试点。
+- **Claude Code**：Node 生态，iPad 本地跑不动——继续走"宿主机跑 agent、
+  iPad 做 herdr 终端/看板"的现状架构。
