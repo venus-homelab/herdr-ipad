@@ -203,3 +203,13 @@ diff 基准后残影消失，因此因果指向重启而非 login 本身。
 
 **复发时取证**：拉伸窗口触发全帧重绘。残影消失 → server 增量帧失步
 （考虑在滚动事件后强制全帧）；仍残留 → 出带渲染事件日志的 debug server。
+
+## 12. 滚轮方向修复（2026-12-01）
+
+**症状**：iPad 上滚轮方向与 Windows 客户端连宿主机相反。
+**根因**：ghostty 的 scroll viewport delta 语义（正 = 视口向下回新内容，
+负 = 向上看历史——herdr 的 scroll_up 发负、scroll_down 发正）与 alacritty
+的 Scroll::Delta（正 = offset 增加 = 向上）**相反**；移植时只验证了行为
+自洽（probe9），没对照调用方约定。修法：scroll_viewport_delta 取反桥接；
+scroll_viewport_row 与公共 delta 解耦（alacritty 原生 offset 空间直算）。
+**教训**：移植 FFI 函数时逐个对照**调用方的符号约定**，行为自洽 ≠ 语义正确。
