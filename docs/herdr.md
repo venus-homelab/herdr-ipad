@@ -231,3 +231,32 @@ JS 运行时路线（跑 Claude Code）与 Rust agent CLI 路线。
   两个 crate，cc 交叉环境现成）。cargo check 跑通后即部署试点。
 - **Claude Code**：Node 生态，iPad 本地跑不动——继续走"宿主机跑 agent、
   iPad 做 herdr 终端/看板"的现状架构。
+
+## 14. JS 运行时三连判死 + Node 生态分工（2026-12-01 收档）
+
+**问题**：armv7s 上有没有能用的 JS 运行时？有没有兼容 Node 生态的？
+
+**三连判定**（证据见上文与仓库记录）：
+
+| 运行时 | JS 引擎 | 判死点 |
+|---|---|---|
+| bun（Rust 化新版） | WebKit JSC（C++，vendor checkout） | WebKit 官方弃 32 位 ARM；fork 状态未知 + 10 个 C 底座陪绑 |
+| deno | V8（C++，rusty_v8） | rusty_v8 官方 44 个预编译资产（v152.2.0）**全部 64 位**；"iOS + 32 位 ARM"组合在 V8 源码里从未存在 |
+| Node 本体 | V8 | nodejs-mobile 补丁集停在 Node 10/12；现代 Claude Code 需 Node 18+ |
+
+**结构性根因**：iPad4 的 A6X 是 32 位 CPU——现代 JS 引擎（JSC/V8）的
+新版本都只活 64 位。这是平台代差，不是移植技术问题。
+
+**"能跑 JS" ≠ "能跑 agent"**：Claude Code/Gemini CLI 需要 Node 18+ 级别的
+完整 node:* API + JIT 级性能，任何 armv7s 引擎（系统 JSC ES2017 /
+QuickJS-NG ES2023 / Boa 纯 Rust）都撑不起。
+
+**armv7s 上"能用"的 JS 运行时**（脚本场景，待 probe11 实测）：
+系统 JavaScriptCore.framework（零移植，ES2017）、QuickJS-NG + rquickjs
+（ES2023，纯 C 2MB）、Boa（纯 Rust）。配套 polyfill 运行时 txiki.js。
+
+**Node 生态的真实替代**：
+1. herdr 远程架构——Node 工具跑宿主机，iPad 是终端/看板（现状，正确姿势）
+2. npm 热门工具的 Rust 原生替身直接装：codex（agent）、oxlint（lint）、
+   dprint（format）、tsgo（微软官方 Rust TS）、rolldown（bundler）
+3. iPad 本地 agent = codex（见 §13）
