@@ -263,3 +263,35 @@ QuickJS-NG ES2023 / Boa 纯 Rust）都撑不起。
 2. npm 热门工具的 Rust 原生替身直接装：codex（agent）、oxlint（lint）、
    dprint（format）、tsgo（微软官方 Rust TS）、rolldown（bundler）
 3. iPad 本地 agent = codex（见 §13）
+
+## 15. lexe（QuickJS 系 Node 兼容运行时）armv7s 移植成功（2026-12-02）
+
+**lexe**（[Ray-D-Song/lexe](https://github.com/Ray-D-Song/lexe)，LLRT fork）
+在 iPad4 armv7s 上**编译通过、链接成功、设备运行验证通过**。
+
+**验证结果**（设备实测）：
+- `console.log` ✓、`path.join` ✓、JSON ✓、Date ✓
+- `fs.writeFileSync/readFileSync/existsSync/readdirSync` ✓
+- `crypto.createHash("sha256")` ✓
+
+**与 §14 三连判死的关系**：lexe 是 QuickJS 引擎（非 V8/JSC），不受
+"现代 JS 引擎只活 64 位"的结构性限制。lexe 的 Node API 覆盖度（fs/crypto/
+path/http/net/tls 等）远超"能跑 JS"的最低线，是 armv7s 上**第一个可用的
+Node 兼容运行时**。
+
+**移植代价**（9 项补丁）：
+1. rquickjs-sys bindgen armv7s-apple-ios 绑定（Apple ABI double align=4）
+2. lexe_utils/lexe_napi size_t u64→qjs::size_t（8 处）
+3. users-0.11.0 registry 补丁（iOS cfg gates）
+4. ring-0.17.14 registry 补丁（ASM_TARGETS ios32 + Apple+ARM 汇编禁令移除
+   + 7 个 pregenerated ios32 .S）
+5. lexe_fs graceful stream-class skip（node:stream JS init 上游未接线）
+6. webassembly/wasmz 从 base 摘除（Zig 无 iOS target）
+7. snmalloc 从 iOS 摘除（std System 分配器）
+8. ios-cc.sh（armv7s cc-wrapper，含 cc-rs MSVC 误判防御）
+9. ios-link.sh + ar/ranlib darwin-format 垫片
+
+**已知缺口**：node:stream JS 模块未注册（上游）→ fs.createReadStream
+不可用（同步 API 正常）；node:webassembly 已摘除；snmalloc 已摘除。
+
+**仓库**：venus-homelab/lexe-ipad（branch: armv7s-ios-clean）
