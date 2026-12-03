@@ -1,13 +1,508 @@
-# herdr 0.9.5 armv7s: agent 面板识别修复(叠序补丁)
+# herdr 0.9.5 armv7s: agent 检测全链打通(叠序补丁)
 # 在 herdr-0.9.5-armv7s-ios.patch 之后应用: patch -p1
-# 背景: iOS fallback 平台无进程枚举(foreground_job 恒 None),
-# detected_agent 恒空 → pi/其它 full-lifecycle 扩展的会话上报全部
-# 按 ProcessExit 压制,agents 侧栏永远为空。无检测能力的平台信任
-# 扩展上报(扩展只活在 pane 的 agent 进程内,上报即活体证明)。
-# 2026-12-03
+#
+# 三层修复(2026-12-03,iPad4/lexe 载体):
+# 1. platform/mod.rs: iOS 启用 macos 平台后端(fallback foreground_job 恒 None
+#    导致 detected_agent 恒空/available_pane_shell 恒 None/agent.start 恒 busy)。
+# 2. platform/macos.rs: libc-0.2.190 将 libproc 标为 iOS 禁用(App Store 政策),
+#    符号在 libSystem 仍在——shim 里 extern 直连 + proc_bsdinfo 结构体逐字段
+#    抄 libc macOS 定义(机型实测: proc_pidinfo 返回 136 ✓ proc_listpids ✓)。
+#    Carbon(TIS 输入源)整簇 cfg(macos) 独享,iOS 不链 Carbon 框架。
+# 3. detect/mod.rs: iOS 10 KERN_PROCARGS2 抹掉 argv 段(实测全缓冲扫描无
+#    cli.js),但 env 段完整→身份走 herdr 内置 HERDR_AGENT env hint;
+#    lexe 宿主加入通用运行时解包名单(argv 可用平台同样生效)。
+#
+# 配套(设备侧): /var/mobile/.local/bin/pi launcher 注入 HERDR_AGENT=pi
+# 后再 exec lexe——进程组 leader 的 env hint 即被 probe 读取命中。
+#
+# state.rs 保留三处 !has_process_detection() 惰性兜底:iOS 该函数现为 true,
+# 全部恢复上游语义;仅对真无检测平台兜底。
+diff -ruN a/src/detect/mod.rs b/src/detect/mod.rs
+--- a/src/detect/mod.rs	2026-12-03 13:55:17.277844909 +0800
++++ b/src/detect/mod.rs	2026-12-03 13:55:17.834382586 +0800
+@@ -427,6 +427,11 @@
+         "node" => cursor_agent_name_from_bundled_node_argv(argv)
+             .or_else(|| script_arg_agent_name(argv, &["-e", "--eval", "-p", "--print"], &[])),
+         "bun" => script_arg_agent_name(argv, &["-e", "--eval", "-p", "--print"], &[]),
++        // lexe(QuickJS 宿主,armv7s iPad 上的 coding-agent 载体): argv[1] 即脚本
++        // 路径(如 .../pi-coding-agent/dist/bundle/cli.js),按包路径后缀识别。
++        "lexe" => argv
++            .get(1)
++            .and_then(|script| agent_name_from_known_package_path(script)),
+         name if is_python_runtime(name) => hermes_installer_agent_name(argv)
+             .or_else(|| script_arg_agent_name(argv, &["-c"], &["-m"])),
+         "sh" | "bash" | "zsh" | "fish" => script_arg_agent_name(argv, &["-c"], &[]),
+@@ -917,6 +922,7 @@
+                 | "cmd"
+                 | "powershell"
+                 | "pwsh"
++                | "lexe"
+         )
+ }
+ 
+diff -ruN a/src/platform/macos.rs b/src/platform/macos.rs
+--- a/src/platform/macos.rs	2026-12-03 13:55:17.308739129 +0800
++++ b/src/platform/macos.rs	2026-12-03 13:55:17.830382424 +0800
+@@ -1,4 +1,67 @@
+ use std::ffi::OsStr;
++
++// ---------------------------------------------------------------------------
++// iOS shim: libc crate 将 libproc 标记为 "Prohibited on iOS/tvOS/watchOS"
++// (App Store 政策,符号在 libSystem 里仍然存在——越狱侧载直连可用)。
++// 结构体定义逐字段抄自 libc-0.2.190 src/unix/bsd/apple/mod.rs(armv7s 上
++// c_char=i8,布局与内核头一致)。2026-12-03 agent 面板识别修复。
++// ---------------------------------------------------------------------------
++#[cfg(target_os = "ios")]
++mod libc_ios {
++    use std::os::raw::{c_char, c_int, c_void};
++
++    pub const PROC_PIDTBSDINFO: c_int = 3;
++    pub const MAXCOMLEN: usize = 16;
++
++    #[repr(C)]
++    pub struct proc_bsdinfo {
++        pub pbi_flags: u32,
++        pub pbi_status: u32,
++        pub pbi_xstatus: u32,
++        pub pbi_pid: u32,
++        pub pbi_ppid: u32,
++        pub pbi_uid: u32,
++        pub pbi_gid: u32,
++        pub pbi_ruid: u32,
++        pub pbi_rgid: u32,
++        pub pbi_svuid: u32,
++        pub pbi_svgid: u32,
++        pub rfu_1: u32,
++        pub pbi_comm: [c_char; MAXCOMLEN],
++        pub pbi_name: [c_char; 32],
++        pub pbi_nfiles: u32,
++        pub pbi_pgid: u32,
++        pub pbi_pjobc: u32,
++        pub e_tdev: u32,
++        pub e_tpgid: u32,
++        pub pbi_nice: i32,
++        pub pbi_start_tvsec: u64,
++        pub pbi_start_tvusec: u64,
++    }
++
++    extern "C" {
++        pub fn proc_listpids(
++            t: u32,
++            typeinfo: u32,
++            buffer: *mut c_void,
++            buffersize: c_int,
++        ) -> c_int;
++        pub fn proc_listallpids(buffer: *mut c_void, buffersize: c_int) -> c_int;
++        pub fn proc_pidinfo(
++            pid: c_int,
++            flavor: c_int,
++            arg: u64,
++            buffer: *mut c_void,
++            buffersize: c_int,
++        ) -> c_int;
++    }
++}
++
++#[cfg(target_os = "macos")]
++use libc::{proc_bsdinfo, proc_listallpids, proc_listpids, proc_pidinfo, PROC_PIDTBSDINFO};
++#[cfg(target_os = "ios")]
++use libc_ios::{proc_bsdinfo, proc_listallpids, proc_listpids, proc_pidinfo, PROC_PIDTBSDINFO};
++
+ use std::io::Write;
+ use std::os::fd::RawFd;
+ use std::os::unix::ffi::OsStrExt;
+@@ -234,148 +297,158 @@
+     format!("'{}'", value.replace('\'', "'\\''"))
+ }
+ 
+-#[repr(C)]
+-struct TisInputSource {
+-    _private: [u8; 0],
+-}
+-
+-type TisInputSourceRef = *const TisInputSource;
+-type CfTypeRef = *const libc::c_void;
+-type CfStringRef = *const libc::c_void;
+-type OsStatus = libc::c_int;
+-type Boolean = libc::c_uchar;
+-
+-#[link(name = "Carbon", kind = "framework")]
+-extern "C" {
+-    #[link_name = "kTISPropertyInputSourceID"]
+-    static TIS_PROPERTY_INPUT_SOURCE_ID: CfStringRef;
+-
+-    #[link_name = "TISCopyCurrentKeyboardInputSource"]
+-    fn tis_copy_current_keyboard_input_source() -> TisInputSourceRef;
+-
+-    #[link_name = "TISCopyCurrentASCIICapableKeyboardLayoutInputSource"]
+-    fn tis_copy_current_ascii_capable_keyboard_layout_input_source() -> TisInputSourceRef;
+-
+-    #[link_name = "TISGetInputSourceProperty"]
+-    fn tis_get_input_source_property(
+-        input_source: TisInputSourceRef,
+-        property_key: CfStringRef,
+-    ) -> CfTypeRef;
+-
+-    #[link_name = "TISSelectInputSource"]
+-    fn tis_select_input_source(input_source: TisInputSourceRef) -> OsStatus;
+-}
+-
+-#[link(name = "CoreFoundation", kind = "framework")]
+-extern "C" {
+-    #[link_name = "CFRelease"]
+-    fn cf_release(value: CfTypeRef);
+-
+-    #[link_name = "CFEqual"]
+-    fn cf_equal(left: CfTypeRef, right: CfTypeRef) -> Boolean;
+-
+-    #[link_name = "kCFRunLoopDefaultMode"]
+-    static CF_RUN_LOOP_DEFAULT_MODE: CfStringRef;
+-
+-    #[link_name = "CFRunLoopRunInMode"]
+-    fn cf_run_loop_run_in_mode(
+-        mode: CfStringRef,
+-        seconds: f64,
+-        return_after_source_handled: Boolean,
+-    ) -> libc::c_int;
+-}
+-
+-/// Pump the main thread's run loop once (non-blocking) so the process receives the
+-/// `kTISNotifySelectedKeyboardInputSourceChanged` notification and refreshes the per-process cache
+-/// that `TISCopyCurrentKeyboardInputSource` reads. That notification arrives only via the main
+-/// thread's run loop, so a process that never runs a CFRunLoop (the headless server) reads a stale
+-/// source. Must run on the main thread.
+-pub(crate) fn pump_input_source_runloop() {
+-    debug_assert!(
+-        // SAFETY: `pthread_main_np` is always safe to call.
+-        unsafe { libc::pthread_main_np() } != 0,
+-        "pump_input_source_runloop must run on the main thread"
+-    );
+-    // SAFETY: `CFRunLoopRunInMode` is thread-safe; a 0-second call drains the ready sources and
+-    // returns immediately (no blocking). `CF_RUN_LOOP_DEFAULT_MODE` is a framework-owned constant.
+-    unsafe {
+-        let _ = cf_run_loop_run_in_mode(CF_RUN_LOOP_DEFAULT_MODE, 0.0, 0);
++#[cfg(target_os = "macos")]
++mod input_source {
++    use super::*;
++
++    #[repr(C)]
++    struct TisInputSource {
++        _private: [u8; 0],
++    }
++
++    type TisInputSourceRef = *const TisInputSource;
++    type CfTypeRef = *const libc::c_void;
++    type CfStringRef = *const libc::c_void;
++    type OsStatus = libc::c_int;
++    type Boolean = libc::c_uchar;
++
++    #[link(name = "Carbon", kind = "framework")]
++    extern "C" {
++        #[link_name = "kTISPropertyInputSourceID"]
++        static TIS_PROPERTY_INPUT_SOURCE_ID: CfStringRef;
++
++        #[link_name = "TISCopyCurrentKeyboardInputSource"]
++        fn tis_copy_current_keyboard_input_source() -> TisInputSourceRef;
++
++        #[link_name = "TISCopyCurrentASCIICapableKeyboardLayoutInputSource"]
++        fn tis_copy_current_ascii_capable_keyboard_layout_input_source() -> TisInputSourceRef;
++
++        #[link_name = "TISGetInputSourceProperty"]
++        fn tis_get_input_source_property(
++            input_source: TisInputSourceRef,
++            property_key: CfStringRef,
++        ) -> CfTypeRef;
++
++        #[link_name = "TISSelectInputSource"]
++        fn tis_select_input_source(input_source: TisInputSourceRef) -> OsStatus;
++    }
++
++    #[link(name = "CoreFoundation", kind = "framework")]
++    extern "C" {
++        #[link_name = "CFRelease"]
++        fn cf_release(value: CfTypeRef);
++
++        #[link_name = "CFEqual"]
++        fn cf_equal(left: CfTypeRef, right: CfTypeRef) -> Boolean;
++
++        #[link_name = "kCFRunLoopDefaultMode"]
++        static CF_RUN_LOOP_DEFAULT_MODE: CfStringRef;
++
++        #[link_name = "CFRunLoopRunInMode"]
++        fn cf_run_loop_run_in_mode(
++            mode: CfStringRef,
++            seconds: f64,
++            return_after_source_handled: Boolean,
++        ) -> libc::c_int;
+     }
+-}
+ 
+-#[derive(Debug)]
+-struct RetainedInputSource(NonNull<TisInputSource>);
+-
+-impl RetainedInputSource {
+-    /// Takes ownership of a retained reference returned by a TIS `Copy` function.
+-    unsafe fn from_copy(raw: TisInputSourceRef) -> Option<Self> {
+-        NonNull::new(raw as *mut TisInputSource).map(Self)
++    /// Pump the main thread's run loop once (non-blocking) so the process receives the
++    /// `kTISNotifySelectedKeyboardInputSourceChanged` notification and refreshes the per-process cache
++    /// that `TISCopyCurrentKeyboardInputSource` reads. That notification arrives only via the main
++    /// thread's run loop, so a process that never runs a CFRunLoop (the headless server) reads a stale
++    /// source. Must run on the main thread.
++    pub(crate) fn pump_input_source_runloop() {
++        debug_assert!(
++            // SAFETY: `pthread_main_np` is always safe to call.
++            unsafe { libc::pthread_main_np() } != 0,
++            "pump_input_source_runloop must run on the main thread"
++        );
++        // SAFETY: `CFRunLoopRunInMode` is thread-safe; a 0-second call drains the ready sources and
++        // returns immediately (no blocking). `CF_RUN_LOOP_DEFAULT_MODE` is a framework-owned constant.
++        unsafe {
++            let _ = cf_run_loop_run_in_mode(CF_RUN_LOOP_DEFAULT_MODE, 0.0, 0);
++        }
+     }
+ 
+-    fn select(&self) -> OsStatus {
+-        // SAFETY: this wrapper keeps the retained input source alive for the call.
+-        unsafe { tis_select_input_source(self.0.as_ptr()) }
+-    }
++    #[derive(Debug)]
++    struct RetainedInputSource(NonNull<TisInputSource>);
+ 
+-    fn has_same_id(&self, other: &Self) -> bool {
+-        // SAFETY: TIS property values stay valid while their input sources are alive;
+-        // both wrappers outlive this comparison.
+-        unsafe {
+-            let left = tis_get_input_source_property(self.0.as_ptr(), TIS_PROPERTY_INPUT_SOURCE_ID);
+-            let right =
+-                tis_get_input_source_property(other.0.as_ptr(), TIS_PROPERTY_INPUT_SOURCE_ID);
+-            !left.is_null() && !right.is_null() && cf_equal(left, right) != 0
++    impl RetainedInputSource {
++        /// Takes ownership of a retained reference returned by a TIS `Copy` function.
++        unsafe fn from_copy(raw: TisInputSourceRef) -> Option<Self> {
++            NonNull::new(raw as *mut TisInputSource).map(Self)
++        }
++
++        fn select(&self) -> OsStatus {
++            // SAFETY: this wrapper keeps the retained input source alive for the call.
++            unsafe { tis_select_input_source(self.0.as_ptr()) }
++        }
++
++        fn has_same_id(&self, other: &Self) -> bool {
++            // SAFETY: TIS property values stay valid while their input sources are alive;
++            // both wrappers outlive this comparison.
++            unsafe {
++                let left = tis_get_input_source_property(self.0.as_ptr(), TIS_PROPERTY_INPUT_SOURCE_ID);
++                let right =
++                    tis_get_input_source_property(other.0.as_ptr(), TIS_PROPERTY_INPUT_SOURCE_ID);
++                !left.is_null() && !right.is_null() && cf_equal(left, right) != 0
++            }
+         }
+     }
+-}
+ 
+-impl Drop for RetainedInputSource {
+-    fn drop(&mut self) {
+-        // SAFETY: `from_copy` gives this wrapper ownership of one retain.
+-        unsafe { cf_release(self.0.as_ptr().cast()) }
++    impl Drop for RetainedInputSource {
++        fn drop(&mut self) {
++            // SAFETY: `from_copy` gives this wrapper ownership of one retain.
++            unsafe { cf_release(self.0.as_ptr().cast()) }
++        }
+     }
+-}
+ 
+-#[derive(Debug)]
+-pub(crate) struct InputSourceRestore {
+-    previous: RetainedInputSource,
+-}
++    #[derive(Debug)]
++    pub(crate) struct InputSourceRestore {
++        previous: RetainedInputSource,
++    }
+ 
+-impl Drop for InputSourceRestore {
+-    fn drop(&mut self) {
+-        let status = self.previous.select();
+-        if status != 0 {
+-            tracing::debug!(
+-                status,
+-                "failed to restore host input source after prefix mode"
+-            );
++    impl Drop for InputSourceRestore {
++        fn drop(&mut self) {
++            let status = self.previous.select();
++            if status != 0 {
++                tracing::debug!(
++                    status,
++                    "failed to restore host input source after prefix mode"
++                );
++            }
+         }
+     }
+-}
+ 
+-pub(crate) fn switch_to_ascii_input_source() -> Option<InputSourceRestore> {
+-    // SAFETY: both Carbon `Copy` functions transfer one retain to the caller.
+-    let current =
+-        unsafe { RetainedInputSource::from_copy(tis_copy_current_keyboard_input_source())? };
+-    let ascii = unsafe {
+-        RetainedInputSource::from_copy(
+-            tis_copy_current_ascii_capable_keyboard_layout_input_source(),
+-        )?
+-    };
++    pub(crate) fn switch_to_ascii_input_source() -> Option<InputSourceRestore> {
++        // SAFETY: both Carbon `Copy` functions transfer one retain to the caller.
++        let current =
++            unsafe { RetainedInputSource::from_copy(tis_copy_current_keyboard_input_source())? };
++        let ascii = unsafe {
++            RetainedInputSource::from_copy(
++                tis_copy_current_ascii_capable_keyboard_layout_input_source(),
++            )?
++        };
+ 
+-    if current.has_same_id(&ascii) {
+-        return None;
+-    }
++        if current.has_same_id(&ascii) {
++            return None;
++        }
+ 
+-    let status = ascii.select();
+-    if status != 0 {
+-        tracing::debug!(status, "failed to switch host input source for prefix mode");
+-        return None;
+-    }
++        let status = ascii.select();
++        if status != 0 {
++            tracing::debug!(status, "failed to switch host input source for prefix mode");
++            return None;
++        }
+ 
+-    Some(InputSourceRestore { previous: current })
++        Some(InputSourceRestore { previous: current })
++    }
+ }
+ 
++#[cfg(target_os = "macos")]
++pub(crate) use input_source::{
++    pump_input_source_runloop, switch_to_ascii_input_source, InputSourceRestore,
++};
++
+ pub fn raise_server_nofile_limit() {
+     match raise_nofile_limit(SERVER_NOFILE_LIMIT_TARGET) {
+         Ok(None) => {}
+@@ -493,7 +566,7 @@
+         let mut pids = vec![0 as libc::pid_t; capacity];
+         let buffer_bytes = pids.len() * std::mem::size_of::<libc::pid_t>();
+         let returned_bytes = unsafe {
+-            libc::proc_listpids(
++            proc_listpids(
+                 PROC_PGRP_ONLY,
+                 process_group_id,
+                 pids.as_mut_ptr() as *mut libc::c_void,
+@@ -518,13 +591,13 @@
+ /// Read `e_tpgid` (foreground process group of the controlling terminal)
+ /// for the given PID.
+ pub fn foreground_process_group_id(pid: u32) -> Option<u32> {
+-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
++    let mut info: proc_bsdinfo = unsafe { std::mem::zeroed() };
++    let size = std::mem::size_of::<proc_bsdinfo>() as libc::c_int;
+ 
+     let ret = unsafe {
+-        libc::proc_pidinfo(
++        proc_pidinfo(
+             pid as libc::c_int,
+-            libc::PROC_PIDTBSDINFO,
++            PROC_PIDTBSDINFO,
+             0,
+             &mut info as *mut _ as *mut libc::c_void,
+             size,
+@@ -939,7 +1012,7 @@
+         .then_some(process.pbi_pgid)
+ }
+ 
+-fn bsdinfo_start_token(info: &libc::proc_bsdinfo) -> u64 {
++fn bsdinfo_start_token(info: &proc_bsdinfo) -> u64 {
+     info.pbi_start_tvsec
+         .saturating_mul(1_000_000)
+         .saturating_add(info.pbi_start_tvusec)
+@@ -965,14 +1038,14 @@
+     Some((comm_from_bsdinfo(&info)?, info.pbi_ppid))
+ }
+ 
+-fn process_bsdinfo(pid: u32) -> Option<libc::proc_bsdinfo> {
+-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
++fn process_bsdinfo(pid: u32) -> Option<proc_bsdinfo> {
++    let mut info: proc_bsdinfo = unsafe { std::mem::zeroed() };
++    let size = std::mem::size_of::<proc_bsdinfo>() as libc::c_int;
+ 
+     let ret = unsafe {
+-        libc::proc_pidinfo(
++        proc_pidinfo(
+             pid as libc::c_int,
+-            libc::PROC_PIDTBSDINFO,
++            PROC_PIDTBSDINFO,
+             0,
+             &mut info as *mut _ as *mut libc::c_void,
+             size,
+@@ -982,7 +1055,7 @@
+     (ret == size).then_some(info)
+ }
+ 
+-fn comm_from_bsdinfo(info: &libc::proc_bsdinfo) -> Option<String> {
++fn comm_from_bsdinfo(info: &proc_bsdinfo) -> Option<String> {
+     let end = info
+         .pbi_comm
+         .iter()
+@@ -1080,6 +1153,14 @@
+ /// Get the current working directory of a process.
+ ///
+ /// Uses `proc_pidinfo(PROC_PIDVNODEPATHINFO)` to read `pvi_cdir.vip_path`.
++#[cfg(target_os = "ios")]
++pub fn process_cwd(_pid: u32) -> Option<PathBuf> {
++    // proc_vnodepathinfo 也在 libc 的 iOS 禁用清单里;pane cwd 展示对
++    // agent 识别非关键,iOS 上返回 None 即可。
++    None
++}
++
++#[cfg(target_os = "macos")]
+ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
+     if pid == 0 {
+         return None;
+@@ -1089,7 +1170,7 @@
+     let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+ 
+     let ret = unsafe {
+-        libc::proc_pidinfo(
++        proc_pidinfo(
+             pid as libc::c_int,
+             libc::PROC_PIDVNODEPATHINFO,
+             0,
+@@ -1135,7 +1216,7 @@
+ }
+ 
+ fn all_pids() -> Vec<u32> {
+-    let initial_count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
++    let initial_count = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+     let mut capacity = if initial_count > 0 {
+         initial_count as usize + 128
+     } else {
+@@ -1145,7 +1226,7 @@
+     for _ in 0..8 {
+         let mut pids = vec![0 as libc::pid_t; capacity];
+         let count = unsafe {
+-            libc::proc_listallpids(
++            proc_listallpids(
+                 pids.as_mut_ptr() as *mut libc::c_void,
+                 (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
+             )
 diff -ruN a/src/platform/mod.rs b/src/platform/mod.rs
---- a/src/platform/mod.rs	2026-12-03 12:14:53.077633905 +0800
-+++ b/src/platform/mod.rs	2026-12-03 12:15:00.823947847 +0800
+--- a/src/platform/mod.rs	2026-12-03 13:55:17.735090943 +0800
++++ b/src/platform/mod.rs	2026-12-03 13:55:17.825382220 +0800
 @@ -92,6 +92,21 @@
      pub cmdline: Option<String>,
  }
@@ -17,11 +512,11 @@ diff -ruN a/src/platform/mod.rs b/src/platform/mod.rs
 +/// agent 身份只能信任 pane 内扩展的上报——扩展本就只活在 pane 的
 +/// agent 进程里,上报即活体证明(2026-12-03, pi agents 面板空洞修复)。
 +pub fn has_process_detection() -> bool {
-+    #[cfg(any(target_os = "linux", target_os = "macos"))]
++    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
 +    {
 +        true
 +    }
-+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
++    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
 +    {
 +        false
 +    }
@@ -30,19 +525,128 @@ diff -ruN a/src/platform/mod.rs b/src/platform/mod.rs
  #[derive(Debug, Clone, PartialEq, Eq)]
  pub struct ForegroundJob {
      pub process_group_id: u32,
+@@ -290,7 +305,7 @@
+     Ok(false)
+ }
+ 
+-#[cfg(any(target_os = "linux", target_os = "macos"))]
++#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+ pub fn detach_server_daemon_command(command: &mut std::process::Command) {
+     use std::os::unix::process::CommandExt;
+ 
+@@ -307,7 +322,7 @@
+     }
+ }
+ 
+-#[cfg(any(target_os = "linux", target_os = "macos"))]
++#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+ pub fn current_process_is_detached_server_daemon() -> bool {
+     unsafe { libc::getsid(0) == libc::getpid() }
+ }
+@@ -462,9 +477,9 @@
+ #[cfg(target_os = "linux")]
+ pub use linux::*;
+ 
+-#[cfg(target_os = "macos")]
++#[cfg(any(target_os = "macos", target_os = "ios"))]
+ mod macos;
+-#[cfg(target_os = "macos")]
++#[cfg(any(target_os = "macos", target_os = "ios"))]
+ pub use macos::*;
+ 
+ #[cfg(target_os = "windows")]
+@@ -475,12 +490,22 @@
+ #[cfg(not(windows))]
+ pub(crate) use process_cwd as pane_process_cwd;
+ 
+-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
++#[cfg(not(any(
++    target_os = "linux",
++    target_os = "macos",
++    target_os = "ios",
++    target_os = "windows"
++)))]
+ mod fallback;
+-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
++#[cfg(not(any(
++    target_os = "linux",
++    target_os = "macos",
++    target_os = "ios",
++    target_os = "windows"
++)))]
+ pub use fallback::*;
+ 
+-#[cfg(any(target_os = "linux", target_os = "macos"))]
++#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+ pub(crate) fn available_pane_shell_from_job(child_pid: u32, job: ForegroundJob) -> Option<String> {
+     if job.process_group_id != child_pid
+         || job.processes.iter().any(|process| process.pid != child_pid)
+@@ -503,7 +528,7 @@
+         .to_ascii_lowercase()
+ }
+ 
+-#[cfg(any(target_os = "linux", target_os = "macos"))]
++#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+ pub(crate) fn is_powershell_process_name(name: &str) -> bool {
+     matches!(
+         normalized_process_name(name).as_str(),
+@@ -511,7 +536,7 @@
+     )
+ }
+ 
+-#[cfg(any(target_os = "linux", target_os = "macos"))]
++#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+ pub(crate) fn interactive_unix_shell_command(
+     argv: &[String],
+     shell_name: &str,
+@@ -594,12 +619,12 @@
+     )
+ }
+ 
+-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
++#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+ pub fn process_agent_hint(_pid: u32) -> Option<crate::detect::Agent> {
+     None
+ }
+ 
+-#[cfg(any(target_os = "linux", target_os = "macos"))]
++#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+ pub(crate) fn parse_agent_env_hint(environ: &[u8]) -> Option<crate::detect::Agent> {
+     for record in environ.split(|&byte| byte == 0) {
+         let Some(value) = record.strip_prefix(b"HERDR_AGENT=") else {
 diff -ruN a/src/terminal/state.rs b/src/terminal/state.rs
---- a/src/terminal/state.rs	2026-12-03 12:14:42.038408238 +0800
-+++ b/src/terminal/state.rs	2026-12-03 12:15:00.831948171 +0800
-@@ -1468,8 +1468,11 @@
+--- a/src/terminal/state.rs	2026-12-03 13:55:17.346362722 +0800
++++ b/src/terminal/state.rs	2026-12-03 13:55:17.839382790 +0800
+@@ -1468,8 +1468,12 @@
      ) -> Option<TerminalStateMutation> {
          let session_ref = session_ref?;
          let known_agent = crate::detect::parse_agent_label(&agent_label);
 +        // 无进程检测能力的平台(iOS fallback)信任扩展上报:扩展只活在
 +        // pane 的 agent 进程里,上报即活体证明(否则全部上报被当作
 +        // ProcessExit 压制,agents 面板永远为空)。
++        let platform_detects = crate::platform::has_process_detection();
          let process_present = known_agent.is_some()
 -            && self.detected_agent == known_agent
-+            && (self.detected_agent == known_agent || !crate::platform::has_process_detection())
++            && (self.detected_agent == known_agent || !platform_detects)
              && self.recent_agent_process_exit.is_none();
          let full_lifecycle_source =
              crate::detect::full_lifecycle_hook_authority(&source, &agent_label);
+@@ -1525,6 +1529,7 @@
+         }
+         if full_lifecycle_source
+             && !selection_can_reconcile
++            && platform_detects
+             && (!process_present || generation_gated || !session_anchored)
+         {
+             if !Self::session_start_source_is_recognized(session_start_source.as_deref()) {
+@@ -2032,7 +2037,9 @@
+     fn hook_authority_is_effective(&self, authority: &HookAuthority) -> bool {
+         !crate::detect::full_lifecycle_hook_authority(&authority.source, &authority.agent_label)
+             || crate::detect::parse_agent_label(&authority.agent_label).is_none_or(|agent| {
+-                self.detected_agent == Some(agent) && self.recent_agent_process_exit.is_none()
++                self.detected_agent == Some(agent)
++                    || (!crate::platform::has_process_detection()
++                        && self.recent_agent_process_exit.is_none())
+             })
+     }
+ 
