@@ -295,3 +295,39 @@ Node 兼容运行时**。
 不可用（同步 API 正常）；node:webassembly 已摘除；snmalloc 已摘除。
 
 **仓库**：venus-homelab/lexe-ipad（branch: armv7s-ios-clean）
+
+## 11. agent 面板识别（2026-12-03 修复，iPad4 + lexe 载体）
+
+**症状**：pane 里跑着 pi（终端标题都是 "π - mobile"），左侧 agents
+状态栏 / `herdr agent list` 始终为空。
+
+**根因三层**（设备实证，见 probes/ios-procprobe.c）：
+
+1. **平台层**：iOS 构建走 `cfg(not(linux,macos))` fallback 后端，
+   `foreground_job`/`available_pane_shell` 恒 None → detected_agent 恒空、
+   `agent.start` 恒报 `agent_pane_busy`。**修复**：iOS 启用 macos 后端。
+2. **符号层**：libc-0.2.190 把 libproc（proc_pidinfo/proc_listpids）标为
+   "Prohibited on iOS"（App Store 政策，非符号缺失）。**修复**：macos.rs 内
+   iOS shim——extern "C" 直连 libSystem + `proc_bsdinfo` 结构体逐字段抄
+   libc macOS 定义。机型实测：proc_pidinfo 返回 136 ✓ proc_listallpids ✓。
+   Carbon（TIS 输入源）整簇保持 macos 独享（iOS 不链接 Carbon 框架）。
+3. **argv 层**：**iOS 10 的 KERN_PROCARGS2 抹掉 argv 段**（全缓冲扫描
+   cli.js 无命中；exec_path 截尾成 "il/mobile"，argc 保留，**env 段完整**）。
+   herdr 检测依赖 argv 解包（lexe cli.js → pi）全部失效。**修复**：
+   身份走 herdr 内置 `HERDR_AGENT` env hint（`process_agent_hint` 读
+   procargs2_env）+ lexe 加入通用运行时解包名单（argv 可用平台同样生效）。
+
+**设备配套**：`/var/mobile/.local/bin/pi` launcher 先
+`HERDR_AGENT=pi; export HERDR_AGENT` 再 `exec lexe cli.js`——进程组
+leader 的 env hint 即被 probe 读取命中（read_hint 路径）。
+
+**验证**：新 pane 内启动 pi → `herdr agent list` 出现 agent=pi、
+agent_session 挂载（扩展上报被受理）、状态 idle/done 正常流转。
+
+**叠序补丁**：`patches/herdr-0.9.5-agent-detect-fallback.patch`
+（在主 port patch 之后 `patch -p1` 应用；含 4 文件终态，
+已自验证 pristine+主patch+补丁 == herdr-src）。
+
+**注意**：KERN_PROCARGS2 的 argv 抹除是 iOS 内核行为，未来若 macOS-style
+argv 识别回归会静默失效——env hint 是 iOS 上的主通道，勿删 launcher 的
+HERDR_AGENT 注入。
