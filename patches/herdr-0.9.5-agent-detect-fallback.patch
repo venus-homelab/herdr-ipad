@@ -1,0 +1,48 @@
+# herdr 0.9.5 armv7s: agent 面板识别修复(叠序补丁)
+# 在 herdr-0.9.5-armv7s-ios.patch 之后应用: patch -p1
+# 背景: iOS fallback 平台无进程枚举(foreground_job 恒 None),
+# detected_agent 恒空 → pi/其它 full-lifecycle 扩展的会话上报全部
+# 按 ProcessExit 压制,agents 侧栏永远为空。无检测能力的平台信任
+# 扩展上报(扩展只活在 pane 的 agent 进程内,上报即活体证明)。
+# 2026-12-03
+diff -ruN a/src/platform/mod.rs b/src/platform/mod.rs
+--- a/src/platform/mod.rs	2026-12-03 12:14:53.077633905 +0800
++++ b/src/platform/mod.rs	2026-12-03 12:15:00.823947847 +0800
+@@ -92,6 +92,21 @@
+     pub cmdline: Option<String>,
+ }
+ 
++/// 平台是否具备前台进程枚举能力(foreground_job 非恒 None)。
++/// iPad/iOS fallback 后端没有进程枚举(foreground_job 恒 None),
++/// agent 身份只能信任 pane 内扩展的上报——扩展本就只活在 pane 的
++/// agent 进程里,上报即活体证明(2026-12-03, pi agents 面板空洞修复)。
++pub fn has_process_detection() -> bool {
++    #[cfg(any(target_os = "linux", target_os = "macos"))]
++    {
++        true
++    }
++    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
++    {
++        false
++    }
++}
++
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub struct ForegroundJob {
+     pub process_group_id: u32,
+diff -ruN a/src/terminal/state.rs b/src/terminal/state.rs
+--- a/src/terminal/state.rs	2026-12-03 12:14:42.038408238 +0800
++++ b/src/terminal/state.rs	2026-12-03 12:15:00.831948171 +0800
+@@ -1468,8 +1468,11 @@
+     ) -> Option<TerminalStateMutation> {
+         let session_ref = session_ref?;
+         let known_agent = crate::detect::parse_agent_label(&agent_label);
++        // 无进程检测能力的平台(iOS fallback)信任扩展上报:扩展只活在
++        // pane 的 agent 进程里,上报即活体证明(否则全部上报被当作
++        // ProcessExit 压制,agents 面板永远为空)。
+         let process_present = known_agent.is_some()
+-            && self.detected_agent == known_agent
++            && (self.detected_agent == known_agent || !crate::platform::has_process_detection())
+             && self.recent_agent_process_exit.is_none();
+         let full_lifecycle_source =
+             crate::detect::full_lifecycle_hook_authority(&source, &agent_label);
